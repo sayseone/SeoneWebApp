@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#111214">
+  <meta name="description" content="SaySeone — share little moments with your people.">
+  <title>SaySeone</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Outfit:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.7.2/css/all.min.css" referrerpolicy="no-referrer">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <a class="brand" href="#" aria-label="SaySeone home">
+        <span class="brand-mark">S</span><span class="brand-name">aySeone</span>
+      </a>
+      <nav class="main-nav" aria-label="Main navigation">
+        <button class="nav-item active" data-view="home"><span class="nav-icon"><i class="fa-solid fa-house" aria-hidden="true"></i></span><span>Home</span></button>
+        <button class="nav-item" data-view="explore"><span class="nav-icon"><i class="fa-solid fa-magnifying-glass" aria-hidden="true"></i></span><span>Explore</span></button>
+        <button class="nav-item" data-view="messages"><span class="nav-icon"><i class="fa-regular fa-paper-plane" aria-hidden="true"></i></span><span>Messages</span></button><button class="nav-item" data-view="saved"><span class="nav-icon"><i class="fa-regular fa-bookmark" aria-hidden="true"></i></span><span>Saved</span></button>
+        <button class="nav-item" data-view="profile"><span class="nav-icon"><i class="fa-regular fa-circle-user" aria-hidden="true"></i></span><span>My profile</span></button>
+      </nav>
+      <div class="sidebar-bottom">
+        <div class="mini-note"><span class="note-spark">✦</span><p></p></div>
+        <button class="nav-item" id="signoutBtn" hidden><span class="nav-icon"><i class="fa-solid fa-arrow-right-from-bracket" aria-hidden="true"></i></span><span>Sign out</span></button>
+        <div class="sidebar-footer"></div>
+      </div>
+    </aside>
+
+    <main class="main-content">
+      <header class="topbar">
+        <div class="mobile-brand"><span class="brand-mark">S</span><span class="brand-name">aySeone</span></div>
+        <div class="search-wrap"><span class="search-icon"><i class="fa-solid fa-magnifying-glass" aria-hidden="true"></i></span><input id="searchInput" type="search" placeholder="Search people or captions" aria-label="Search posts"></div>
+        <div class="top-actions">
+          <button class="icon-button" id="newPostTop" aria-label="Create post" title="Create post"><i class="fa-regular fa-square-plus" aria-hidden="true"></i></button>
+          <button class="avatar avatar-small" id="topAvatar" aria-label="My profile">Y</button>
+        </div>
+      </header>
+
+      <div class="content-grid">
+        <section class="feed-column">
+          <div class="welcome-row">
+            <div><h1 id="greeting">Share your moments.</h1><p class="subheading">Photos and stories from your people.</p></div>
+          </div>
+
+          <section class="stories-panel" aria-label="Stories">
+            <div class="section-heading"><div><h2>Stories</h2></div></div>
+            <div class="stories-row">
+              <button class="story story-add" id="storyAdd"><span class="story-ring add-ring"><span class="story-avatar">＋</span></span><span>Your story</span></button>
+              <div class="story-placeholder"><span class="story-ring ring-peach"><span class="story-avatar">A</span></span><span>ananya</span></div>
+              <div class="story-placeholder"><span class="story-ring ring-lilac"><span class="story-avatar">R</span></span><span>riya.jpg</span></div>
+              <div class="story-placeholder"><span class="story-ring ring-mint"><span class="story-avatar">K</span></span><span>kunal</span></div>
+              <div class="story-placeholder"><span class="story-ring ring-yellow"><span class="story-avatar">M</span></span><span>meera</span></div>
+              <div class="story-placeholder story-extra"><span class="story-ring ring-blue"><span class="story-avatar">S</span></span><span>sakshi</span></div>
+            </div>
+            
+          </section>
+
+          <div class="feed-heading"><div><h2 id="feedTitle">For you</h2><p id="feedSubtitle"></p></div><button class="text-button" id="refreshBtn">↻ Refresh</button></div>
+          <section id="messagesView" class="messages-view" hidden><div class="messages-title"><h2>Messages</h2><button class="icon-button" id="newMessage" aria-label="New message">＋</button></div><div class="message-layout"><div class="inbox-list"><div class="inbox-row active"><span class="inbox-avatar">A</span><span><strong>Ananya</strong><small>That looks amazing ✨</small></span><time>2m</time></div><div class="inbox-row"><span class="inbox-avatar lilac">R</span><span><strong>Riya</strong><small>Sent you a photo</small></span><time>1h</time></div><div class="inbox-row"><span class="inbox-avatar peach">K</span><span><strong>Kunal</strong><small>See you soon!</small></span><time>1d</time></div></div><div class="chat-panel"><div class="chat-head"><span class="inbox-avatar">A</span><strong>Ananya</strong></div><div class="chat-messages" id="chatMessages"><p class="chat-date">TODAY</p><div class="bubble incoming">Hey! How was your day?</div><div class="bubble outgoing">Pretty good. Just shared a few photos ♡</div><div class="bubble incoming">That looks amazing ✨</div></div><form class="chat-compose" id="chatForm"><input id="chatInput" placeholder="Message…" autocomplete="off"><button type="submit" aria-label="Send message">➤</button></form></div></div></section><div id="feed" class="feed-list">
+            <div class="loading-card"><span class="loader"></span><p>Getting your feed ready…</p></div>
+          </div>
+          <div id="emptyState" class="empty-state" hidden><div class="empty-illustration">✧</div><h3>No moments here yet</h3><p>Be the first to share something lovely.</p><button class="primary-button" id="emptyCreate">＋ Create a post</button></div>
+        </section>
+
+        <aside class="right-column">
+          <section class="profile-card">
+            <div class="profile-card-top"><span class="tiny-label">YOUR SPACE</span><span class="sparkle">✦</span></div>
+            <div class="profile-card-main"><button class="avatar avatar-large" id="profileAvatar">Y</button><div><h3 id="profileName">Welcome!</h3><p id="profileHandle">Sign in to get started</p></div></div>
+            <p class="profile-bio" id="profileBio">Your profile is your little corner of the verse.</p>
+            <div class="profile-stats"><div><strong id="postCount">0</strong><span>posts</span></div><div><strong>—</strong><span>followers</span></div><div><strong>—</strong><span>following</span></div></div>
+            <button class="outline-button profile-edit-action" id="profileAction" type="button"><i class="fa-regular fa-pen-to-square" aria-hidden="true"></i> Edit profile</button>
+          </section>
+
+          <section class="suggest-card"><div class="section-heading"><div><h2>A gentle reminder</h2><p>For today</p></div><span class="reminder-icon">☼</span></div><blockquote>“You don't have to have it all figured out to enjoy where you are.”</blockquote><div class="reminder-footer"><span>TAKE IT SLOW</span><span>♡</span></div></section>
+          <div class="right-footer"><span>About</span><span>Guidelines</span><span>Privacy</span><p>© 2026 SaySeone · Made with care</p></div>
+        </aside>
+      </div>
+    </main>
+  </div>
+
+  <nav class="mobile-nav" aria-label="Mobile navigation">
+    <button class="mobile-nav-item active" data-view="home" aria-label="Home"><i class="fa-solid fa-house" aria-hidden="true"></i></button>
+    <button class="mobile-nav-item" data-view="explore" aria-label="Explore"><i class="fa-regular fa-compass" aria-hidden="true"></i></button>
+    <button class="mobile-nav-item create-mobile" id="newPostMobile" aria-label="Create post"><i class="fa-solid fa-plus" aria-hidden="true"></i></button>
+    <button class="mobile-nav-item" data-view="messages" aria-label="Messages"><i class="fa-regular fa-paper-plane" aria-hidden="true"></i></button><button class="mobile-nav-item" data-view="saved" aria-label="Saved posts"><i class="fa-regular fa-bookmark" aria-hidden="true"></i></button>
+    <button class="mobile-nav-item" data-view="profile" aria-label="Profile"><i class="fa-regular fa-user" aria-hidden="true"></i></button>
+  </nav>
+
+  <div class="modal-backdrop" id="authModal" hidden>
+    <section class="modal auth-modal" role="dialog" aria-modal="true" aria-labelledby="authTitle">
+      <button class="modal-close" data-close="authModal" aria-label="Close">×</button>
+      <div class="modal-brand"><span class="brand-mark">S</span></div>
+      <p class="eyebrow centered">WELCOME TO YOUR VERSE</p><h2 id="authTitle">Your people are here.</h2><p class="modal-description">Sign in or create an account to share your moments.</p>
+      <div class="auth-tabs"><button class="auth-tab active" data-auth-mode="login">Sign in</button><button class="auth-tab" data-auth-mode="signup">Create account</button></div>
+      <form id="authForm">
+        <label id="nameLabel" hidden>Your name<input id="displayName" type="text" maxlength="40" autocomplete="name" placeholder="What should we call you?"></label>
+        <label>Email address<input id="email" type="email" autocomplete="email" required placeholder="you@example.com"></label>
+        <label>Password<input id="password" type="password" autocomplete="current-password" minlength="6" required placeholder="At least 6 characters"></label>
+        <p class="form-error" id="authError" role="alert"></p>
+        <button class="primary-button full-width" id="authSubmit" type="submit">Sign in <span>→</span></button>
+      </form>
+      <p class="fine-print">By continuing, you agree to be kind and keep this space welcoming.</p>
+    </section>
+  </div>
+
+  <div class="modal-backdrop" id="postModal" hidden>
+    <section class="modal post-modal" role="dialog" aria-modal="true" aria-labelledby="postModalTitle">
+      <button class="modal-close" data-close="postModal" aria-label="Close">×</button>
+      <p class="eyebrow">A MOMENT WORTH SHARING</p><h2 id="postModalTitle">Create a post</h2><p class="modal-description">A photo, a thought, a tiny piece of your day.</p>
+      <form id="postForm">
+        <label class="upload-zone" for="postImage"><span class="upload-icon">↥</span><strong>Choose a photo</strong><span>JPG, PNG or WebP · up to 8 MB</span><input id="postImage" type="file" accept="image/jpeg,image/png,image/webp" required></label>
+        <div id="imagePreview" class="image-preview" hidden><img id="previewImage" alt="Selected post preview"><button type="button" id="removeImage" class="remove-image">Remove photo</button></div>
+        <label>Caption<textarea id="caption" maxlength="1000" rows="3" placeholder="Write a little something…"></textarea><span class="field-hint">Keep it real. Keep it kind.</span></label>
+        <p class="form-error" id="postError" role="alert"></p>
+        <button class="primary-button full-width" id="publishBtn" type="submit">Share moment <span>→</span></button>
+      </form>
+    </section>
+  </div>
+  <div class="modal-backdrop" id="profileModal" hidden>
+    <section class="modal profile-modal" role="dialog" aria-modal="true" aria-labelledby="profileModalTitle">
+      <button class="modal-close" data-close="profileModal" aria-label="Close">×</button>
+      <p class="eyebrow">YOUR ACCOUNT</p><h2 id="profileModalTitle">Edit profile</h2>
+      <form id="profileForm">
+        <label>Display name<input id="editDisplayName" maxlength="40" required></label>
+        <label>Username<input id="editUsername" maxlength="24" pattern="[A-Za-z0-9_.]{3,24}" required></label>
+        <label>Bio<textarea id="editBio" maxlength="160" rows="3" placeholder="A little about you…"></textarea></label>
+        <p class="form-error" id="profileError" role="alert"></p>
+        <button class="primary-button full-width" id="saveProfile" type="submit">Save changes</button>
+      </form>
+    </section>
+  </div>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script type="module" src="app.js"></script>
+</body>
+</html>
