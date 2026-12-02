@@ -1,0 +1,91 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function owns(uid) { return signedIn() && request.auth.uid == uid; }
+
+    match /users/{userId} {
+      allow read: if signedIn();
+      allow create: if owns(userId)
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.keys().hasOnly([
+          'uid', 'displayName', 'username', 'email', 'bio', 'photoURL', 'createdAt'
+        ]);
+      // Accept legacy owner documents that predate the uid field, while restricting editable fields.
+      allow update: if owns(userId)
+        && (!('uid' in resource.data) || resource.data.uid == request.auth.uid)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'displayName', 'username', 'bio', 'photoURL'
+        ]);
+      allow delete: if false;
+
+      match /savedPosts/{postId} {
+        allow read, create, delete: if owns(userId);
+        allow update: if false;
+      }
+    }
+
+    match /posts/{postId} {
+      allow read: if true;
+      // Posts are uploaded to Cloudinary; no Firebase Storage path is required.
+      allow create: if signedIn()
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.keys().hasOnly([
+          'uid', 'displayName', 'username', 'photoURL', 'imageURL',
+          'cloudinaryPublicId', 'caption', 'likes', 'likeCount', 'commentCount', 'createdAt'
+        ])
+        && request.resource.data.imageURL is string
+        && request.resource.data.imageURL.matches('https://res\\.cloudinary\\.com/llgo3roe/image/upload/.*')
+        && request.resource.data.cloudinaryPublicId is string
+        && request.resource.data.caption is string
+        && request.resource.data.caption.size() <= 1000
+        && request.resource.data.likes is list
+        && request.resource.data.likes.size() == 0
+        && request.resource.data.likeCount == 0
+        && request.resource.data.commentCount == 0;
+      allow update: if signedIn() && (
+        (resource.data.uid == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['caption'])
+          && request.resource.data.caption is string
+          && request.resource.data.caption.size() <= 1000)
+        ||
+        (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likes', 'likeCount'])
+          && request.resource.data.likes is list
+          && request.resource.data.likes.size() <= 10000
+          && request.resource.data.likeCount == request.resource.data.likes.size()
+          && (
+            (request.auth.uid in request.resource.data.likes
+              && !(request.auth.uid in resource.data.likes)
+              && request.resource.data.likes.size() == resource.data.likes.size() + 1)
+            ||
+            (!(request.auth.uid in request.resource.data.likes)
+              && request.auth.uid in resource.data.likes
+              && request.resource.data.likes.size() == resource.data.likes.size() - 1)
+          ))
+      );
+      allow delete: if signedIn() && resource.data.uid == request.auth.uid;
+
+      match /likes/{userId} {
+        allow read: if signedIn();
+        allow create: if owns(userId) && request.resource.data.uid == request.auth.uid;
+        allow delete: if owns(userId);
+        allow update: if false;
+      }
+      match /comments/{commentId} {
+        allow read: if true;
+        allow create: if signedIn()
+          && request.resource.data.uid == request.auth.uid
+          && request.resource.data.keys().hasOnly(['uid', 'displayName', 'text', 'createdAt'])
+          && request.resource.data.text is string
+          && request.resource.data.text.size() > 0
+          && request.resource.data.text.size() <= 500;
+        allow update: if signedIn()
+          && resource.data.uid == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['text'])
+          && request.resource.data.text is string
+          && request.resource.data.text.size() <= 500;
+        allow delete: if signedIn() && resource.data.uid == request.auth.uid;
+      }
+    }
+  }
+}
