@@ -6,6 +6,7 @@ import {
   validateProfileInput,
   toggleLikeState,
   toggleReactionOnList,
+  resolveAuthorProfile,
   postMatchesFilter
 } from "/lib/sayseone-core.js";
 
@@ -21,6 +22,7 @@ const state = {
   profile: null,
   posts: [],
   friends: [],
+  usersByUid: {},
   stories: [],
   threads: [],
   saved: new Set(),
@@ -45,6 +47,7 @@ const state = {
   authMode: "login",
   confirmCallback: null,
   unsubscribeFeed: null,
+  unsubscribeUsers: null,
   feedLoading: false,
   toastTimer: null
 };
@@ -153,6 +156,7 @@ async function uploadToCloudinary(file) {
 
 // ---------- Local Storage Persistence (User-created data only, zero mock data) ----------
 function storageKeyForUser() {
+  if (state.mode === "local") return `${LOCAL_STATE_KEY}.local`;
   const uid = state.user?.uid || "guest";
   return `${LOCAL_STATE_KEY}.${uid}`;
 }
@@ -258,7 +262,7 @@ function updateAuthMode() {
 function setView(nextView) {
   state.view = nextView;
   document.body.dataset.view = nextView;
-  $$("[data-view]").forEach((btn) =>
+  $$("button[data-view]").forEach((btn) =>
     btn.classList.toggle("active", btn.dataset.view === nextView)
   );
   renderAll();
@@ -279,6 +283,14 @@ function renderUnreadCounts() {
   }
 }
 
+function resolveAuthor(uid, fallback = {}) {
+  return resolveAuthorProfile(uid, fallback, {
+    currentUser: state.user,
+    currentProfile: state.profile,
+    usersByUid: state.usersByUid
+  });
+}
+
 function getFriendsList() {
   const map = new Map();
   state.friends.forEach((f) => {
@@ -286,11 +298,12 @@ function getFriendsList() {
   });
   state.posts.forEach((p) => {
     if (p.uid && p.uid !== state.user?.uid && !map.has(p.uid)) {
+      const author = resolveAuthor(p.uid, p);
       map.set(p.uid, {
         uid: p.uid,
-        displayName: p.displayName || p.username || "Friend",
-        username: p.username || "friend",
-        photoURL: p.photoURL || ""
+        displayName: author.displayName,
+        username: author.username,
+        photoURL: author.photoURL
       });
     }
   });
@@ -302,7 +315,7 @@ function renderProfileSummary() {
   const profile = state.profile || {};
   const name = profile.displayName || user?.displayName || "Guest";
   const username = profile.username || (user?.email ? user.email.split("@")[0] : "guest");
-  const photo = profile.photoURL || user?.photoURL || "";
+  const photo = profile.photoURL !== undefined ? profile.photoURL : user?.photoURL || "";
   const ownPosts = state.posts.filter((p) => p.uid === user?.uid);
   const friends = getFriendsList();
 
@@ -341,7 +354,10 @@ function renderStories() {
   if (state.view !== "home") return;
 
   const myName = state.profile?.displayName || state.user?.displayName || "Y";
-  const myPhoto = state.profile?.photoURL || state.user?.photoURL || "";
+  const myPhoto =
+    state.profile && state.profile.photoURL !== undefined
+      ? state.profile.photoURL
+      : state.user?.photoURL || "";
   const ownStories = state.stories.filter((s) => s.uid === state.user?.uid);
 
   const ownButton = `
@@ -366,14 +382,15 @@ function renderStories() {
   const friendButtons = [...byAuthor.entries()]
     .map(([uid, items]) => {
       const latest = items[0];
+      const author = resolveAuthor(uid, latest);
       const allSeen = items.every((s) => s.seen);
-      const thumb = latest.photoURL || latest.imageURL || "";
+      const thumb = author.photoURL || latest.imageURL || "";
       return `
-        <button class="story-item" type="button" data-open-story-uid="${escapeHtml(uid)}" aria-label="View ${escapeHtml(latest.displayName)}'s story">
+        <button class="story-item" type="button" data-open-story-uid="${escapeHtml(uid)}" aria-label="View ${escapeHtml(author.displayName)}'s story">
           <span class="story-ring ${allSeen ? "seen" : ""}">
-            <span class="story-ring-inner">${thumb ? `<img src="${escapeHtml(thumb)}" alt="" referrerpolicy="no-referrer">` : escapeHtml(initials(latest.displayName))}</span>
+            <span class="story-ring-inner">${thumb ? `<img src="${escapeHtml(thumb)}" alt="" referrerpolicy="no-referrer">` : escapeHtml(initials(author.displayName))}</span>
           </span>
-          <span class="story-label">${escapeHtml(latest.username || latest.displayName)}</span>
+          <span class="story-label">${escapeHtml(author.username || author.displayName)}</span>
         </button>
       `;
     })
@@ -401,6 +418,8 @@ function renderStorySlide() {
   saveUserExtras();
   renderStories();
 
+  const author = resolveAuthor(story.uid, story);
+
   $("#storyProgressBars").innerHTML = items
     .map(
       (_item, idx) =>
@@ -408,8 +427,8 @@ function renderStorySlide() {
     )
     .join("");
 
-  setAvatar($("#storyViewerAvatar"), story.displayName, story.photoURL);
-  $("#storyViewerName").textContent = story.displayName;
+  setAvatar($("#storyViewerAvatar"), author.displayName, author.photoURL);
+  $("#storyViewerName").textContent = author.displayName;
   $("#storyViewerTime").textContent = formatTime(story.createdAt);
   $("#storyViewerImg").src = story.imageURL;
   $("#storyViewerCaption").textContent = story.caption || "";
@@ -442,13 +461,10 @@ function createPostCardElement(post) {
   const expanded = state.expandedComments.has(post.id);
   const visibleComments = expanded ? comments : comments.slice(0, 2);
   const likesCount = Number(post.likeCount ?? post.likes?.length ?? 0);
-  const authorName = post.displayName || post.username || "Friend";
-
-  // Use live profile avatar if this is the current user's post
-  const authorPhoto =
-    isOwner && state.profile?.photoURL !== undefined
-      ? state.profile.photoURL
-      : post.photoURL || "";
+  const author = resolveAuthor(post.uid, post);
+  const authorName = author.displayName;
+  const authorUsername = author.username;
+  const authorPhoto = author.photoURL;
 
   article.innerHTML = `
     <div class="post-header">
@@ -461,7 +477,7 @@ function createPostCardElement(post) {
         <div class="post-user-top">
           <strong>${escapeHtml(authorName)}</strong>
         </div>
-        <div class="post-meta-line">@${escapeHtml(post.username || "friend")} · ${escapeHtml(formatTime(post.createdAt))}</div>
+        <div class="post-meta-line">@${escapeHtml(authorUsername)} · ${escapeHtml(formatTime(post.createdAt))}</div>
       </div>
       <div class="post-menu-wrap">
         <button class="post-menu-btn" type="button" data-action="menu" data-id="${escapeHtml(post.id)}" aria-label="Post options for ${escapeHtml(authorName)}">
@@ -500,7 +516,10 @@ function createPostCardElement(post) {
     ${post.caption ? `<div class="post-caption"><strong>${escapeHtml(authorName)}</strong><span class="caption-text">${escapeHtml(post.caption)}</span></div>` : ""}
 
     ${comments.length > 2 && !expanded ? `<button class="comment-toggle-btn" type="button" data-action="expand-comments" data-id="${escapeHtml(post.id)}">View all ${comments.length} comments</button>` : ""}
-    ${visibleComments.length ? `<div class="comment-list">${visibleComments.map((c) => `<div class="comment-item"><strong>${escapeHtml(c.displayName || "Friend")}</strong><span>${escapeHtml(c.text || "")}</span></div>`).join("")}</div>` : ""}
+    ${visibleComments.length ? `<div class="comment-list">${visibleComments.map((c) => {
+      const cAuthor = resolveAuthor(c.uid, c);
+      return `<div class="comment-item"><strong>${escapeHtml(cAuthor.displayName)}</strong><span>${escapeHtml(c.text || "")}</span></div>`;
+    }).join("")}</div>` : ""}
 
     <form class="comment-area" data-comment-form="${escapeHtml(post.id)}">
       <input name="comment" type="text" maxlength="500" placeholder="${state.user ? "Add a comment…" : "Sign in to comment"}" aria-label="Add a comment">
@@ -529,8 +548,9 @@ function renderGridTiles(posts, emptyTitle, emptyDesc) {
     .map((post) => {
       const likes = Number(post.likeCount ?? post.likes?.length ?? 0);
       const commentCount = Array.isArray(post.comments) ? post.comments.length : Number(post.commentCount || 0);
+      const author = resolveAuthor(post.uid, post);
       return `
-        <button class="grid-tile" type="button" data-action="open-lightbox" data-id="${escapeHtml(post.id)}" aria-label="Open photo by ${escapeHtml(post.displayName || "friend")}">
+        <button class="grid-tile" type="button" data-action="open-lightbox" data-id="${escapeHtml(post.id)}" aria-label="Open photo by ${escapeHtml(author.displayName)}">
           <img class="${filterClassName(post.filter)}" src="${escapeHtml(post.imageURL)}" alt="${escapeHtml(post.caption || "Photo")}" loading="lazy" referrerpolicy="no-referrer">
           <div class="grid-tile-overlay">
             <span><i class="fa-solid fa-heart" aria-hidden="true"></i> ${likes}</span>
@@ -546,26 +566,26 @@ function renderActivityView() {
   const container = $("#activityView");
   if (!container) return;
   const items = [];
-  const friends = getFriendsList();
 
   state.posts.forEach((post) => {
     (post.likes || []).forEach((uid) => {
       if (uid === state.user?.uid) return;
-      const friend = friends.find((f) => f.uid === uid);
+      const author = resolveAuthor(uid);
       items.push({
         postId: post.id,
-        name: friend?.displayName || "A friend",
-        photoURL: friend?.photoURL || "",
+        name: author.displayName,
+        photoURL: author.photoURL,
         text: "liked your post",
         time: formatTime(post.createdAt),
         thumb: post.imageURL
       });
     });
     (post.comments || []).forEach((comment) => {
+      const author = resolveAuthor(comment.uid, comment);
       items.push({
         postId: post.id,
-        name: comment.displayName || "Friend",
-        photoURL: "",
+        name: author.displayName,
+        photoURL: author.photoURL,
         text: `commented: "${comment.text}"`,
         time: formatTime(comment.createdAt),
         thumb: post.imageURL
@@ -620,7 +640,10 @@ function renderMainContent() {
       feedEl.innerHTML = `<div class="loading-card"><span class="loader"></span><span>Loading posts…</span></div>`;
       return;
     }
-    const posts = state.posts.filter((p) => postMatchesFilter(p, { term, view: "home" }));
+    const posts = state.posts.filter((p) => {
+      const resolved = { ...p, ...resolveAuthor(p.uid, p) };
+      return postMatchesFilter(resolved, { term, view: "home" });
+    });
     feedEl.innerHTML = "";
     if (!posts.length) {
       feedEl.hidden = true;
@@ -701,21 +724,20 @@ function openLightbox(postId) {
   if (!post) return;
   state.lightboxPostId = postId;
 
-  const authorName = post.displayName || post.username || "Friend";
+  const author = resolveAuthor(post.uid, post);
+  const authorName = author.displayName;
+  const authorUsername = author.username;
+  const authorPhoto = author.photoURL;
   const isOwner = !!(state.user && post.uid === state.user.uid);
   const liked = !!(state.user && post.likes?.includes(state.user.uid));
   const saved = state.saved.has(post.id);
   const likesCount = Number(post.likeCount ?? post.likes?.length ?? 0);
-  const authorPhoto =
-    isOwner && state.profile?.photoURL !== undefined
-      ? state.profile.photoURL
-      : post.photoURL || "";
 
   $("#lightboxImage").src = post.imageURL;
   $("#lightboxImage").className = filterClassName(post.filter);
   setAvatar($("#lightboxAvatar"), authorName, authorPhoto);
   $("#lightboxName").textContent = authorName;
-  $("#lightboxMeta").textContent = `@${post.username || "friend"} · ${formatTime(post.createdAt)}`;
+  $("#lightboxMeta").textContent = `@${authorUsername} · ${formatTime(post.createdAt)}`;
   $("#lightboxOwnerActions").hidden = !isOwner;
   $("#lightboxCaption").textContent = post.caption || "";
   $("#lightboxCaption").hidden = !post.caption;
@@ -730,10 +752,10 @@ function openLightbox(postId) {
   const comments = Array.isArray(post.comments) ? post.comments : [];
   $("#lightboxComments").innerHTML = comments.length
     ? comments
-        .map(
-          (c) =>
-            `<div class="comment-item"><strong>${escapeHtml(c.displayName || "Friend")}</strong><span>${escapeHtml(c.text || "")}</span></div>`
-        )
+        .map((c) => {
+          const cAuthor = resolveAuthor(c.uid, c);
+          return `<div class="comment-item"><strong>${escapeHtml(cAuthor.displayName)}</strong><span>${escapeHtml(c.text || "")}</span></div>`;
+        })
         .join("")
     : `<p style="color:var(--ink-muted);font-size:13px;margin:0">No comments yet.</p>`;
 
@@ -752,8 +774,9 @@ function renderInboxList() {
   if (!list) return;
   const term = state.threadSearch.trim().toLowerCase();
   const visible = state.threads.filter((t) => {
+    const partner = resolveAuthor(t.uid, { displayName: t.name, username: t.username, photoURL: t.photoURL });
     if (!term) return true;
-    return `${t.name || ""} ${t.username || ""}`.toLowerCase().includes(term);
+    return `${partner.displayName || ""} ${partner.username || ""}`.toLowerCase().includes(term);
   });
 
   if (!visible.length) {
@@ -763,6 +786,11 @@ function renderInboxList() {
 
   list.innerHTML = visible
     .map((thread) => {
+      const partner = resolveAuthor(thread.uid, {
+        displayName: thread.name,
+        username: thread.username,
+        photoURL: thread.photoURL
+      });
       const last = thread.messages[thread.messages.length - 1];
       const snippet = last
         ? last.imageURL && !last.text
@@ -771,10 +799,10 @@ function renderInboxList() {
         : "No messages yet";
       return `
         <button class="inbox-row ${thread.id === state.activeThreadId ? "active" : ""}" type="button" data-thread-id="${escapeHtml(thread.id)}">
-          <span class="avatar avatar-medium">${thread.photoURL ? `<img src="${escapeHtml(thread.photoURL)}" alt="" referrerpolicy="no-referrer">` : escapeHtml(initials(thread.name))}</span>
+          <span class="avatar avatar-medium">${partner.photoURL ? `<img src="${escapeHtml(partner.photoURL)}" alt="" referrerpolicy="no-referrer">` : escapeHtml(initials(partner.displayName))}</span>
           <div class="inbox-row-body">
             <div class="inbox-row-top">
-              <strong>${escapeHtml(thread.name)}</strong>
+              <strong>${escapeHtml(partner.displayName)}</strong>
               <time>${escapeHtml(formatTime(thread.lastAt))}</time>
             </div>
             <div class="inbox-row-snippet">${escapeHtml(snippet)}</div>
@@ -802,9 +830,14 @@ function renderChatThread() {
     saveUserExtras();
   }
 
-  setAvatar($("#chatThreadAvatar"), thread.name, thread.photoURL);
-  $("#chatThreadName").textContent = thread.name;
-  $("#chatThreadSub").textContent = thread.username ? `@${thread.username}` : "";
+  const partner = resolveAuthor(thread.uid, {
+    displayName: thread.name,
+    username: thread.username,
+    photoURL: thread.photoURL
+  });
+  setAvatar($("#chatThreadAvatar"), partner.displayName, partner.photoURL);
+  $("#chatThreadName").textContent = partner.displayName;
+  $("#chatThreadSub").textContent = partner.username ? `@${partner.username}` : "";
 
   const pinnedMsg = thread.pinnedMessageId
     ? thread.messages.find((m) => m.id === thread.pinnedMessageId)
@@ -815,8 +848,9 @@ function renderChatThread() {
   }
 
   if (state.replyingTo && state.replyingTo.threadId === thread.id) {
+    const replyAuthor = resolveAuthor(state.replyingTo.senderUid, { displayName: state.replyingTo.senderName });
     $("#replyPreviewBar").hidden = false;
-    $("#replyPreviewSender").textContent = state.replyingTo.senderName;
+    $("#replyPreviewSender").textContent = replyAuthor.displayName;
     $("#replyPreviewText").textContent = state.replyingTo.text || "Photo";
   } else {
     $("#replyPreviewBar").hidden = true;
@@ -824,7 +858,7 @@ function renderChatThread() {
 
   const msgContainer = $("#chatMessages");
   if (!thread.messages.length) {
-    msgContainer.innerHTML = `<div style="margin:auto;text-align:center;color:var(--ink-muted);font-size:13px">Say hello to ${escapeHtml(thread.name)}.</div>`;
+    msgContainer.innerHTML = `<div style="margin:auto;text-align:center;color:var(--ink-muted);font-size:13px">Say hello to ${escapeHtml(partner.displayName)}.</div>`;
     return;
   }
 
@@ -832,6 +866,9 @@ function renderChatThread() {
     .map((msg) => {
       const mine = msg.from === "outgoing";
       const myUid = state.user?.uid || "local-you";
+      const replyName = msg.replyTo
+        ? resolveAuthor(msg.replyTo.senderUid, { displayName: msg.replyTo.senderName }).displayName
+        : "";
       const reactionsHtml = (msg.reactions || []).length
         ? `<div class="msg-reactions">
             ${msg.reactions
@@ -847,7 +884,7 @@ function renderChatThread() {
           <div class="msg-stack">
             <div class="msg-bubble-wrap">
               <div class="bubble">
-                ${msg.replyTo ? `<div class="bubble-reply-quote"><strong>${escapeHtml(msg.replyTo.senderName)}</strong>: ${escapeHtml(msg.replyTo.text || "Photo")}</div>` : ""}
+                ${msg.replyTo ? `<div class="bubble-reply-quote"><strong>${escapeHtml(replyName)}</strong>: ${escapeHtml(msg.replyTo.text || "Photo")}</div>` : ""}
                 ${msg.imageURL ? `<img class="bubble-photo" src="${escapeHtml(msg.imageURL)}" alt="Shared photo" referrerpolicy="no-referrer">` : ""}
                 ${msg.text ? `<span>${escapeHtml(msg.text)}</span>` : ""}
               </div>
@@ -1303,12 +1340,40 @@ async function handleProfileSave(event) {
     } else {
       state.user = { ...state.user, ...check.data, photoURL };
       state.profile = { ...(state.profile || {}), ...check.data, photoURL };
+    }
+
+    const uid = state.user?.uid;
+    if (uid) {
+      state.usersByUid[uid] = { ...(state.usersByUid[uid] || {}), uid, ...check.data, photoURL };
       state.posts.forEach((post) => {
-        if (post.uid === state.user.uid) {
+        if (post.uid === uid) {
           post.displayName = check.data.displayName;
           post.username = check.data.username;
           post.photoURL = photoURL;
         }
+        if (Array.isArray(post.comments)) {
+          post.comments.forEach((c) => {
+            if (c.uid === uid) c.displayName = check.data.displayName;
+          });
+        }
+      });
+      state.stories.forEach((story) => {
+        if (story.uid === uid) {
+          story.displayName = check.data.displayName;
+          story.username = check.data.username;
+          story.photoURL = photoURL;
+        }
+      });
+      state.threads.forEach((thread) => {
+        (thread.messages || []).forEach((m) => {
+          if (m.senderUid === uid || (m.from === "outgoing" && !m.senderUid)) {
+            m.senderUid = uid;
+            m.senderName = check.data.displayName;
+          }
+          if (m.replyTo && m.replyTo.senderUid === uid) {
+            m.replyTo.senderName = check.data.displayName;
+          }
+        });
       });
       saveUserExtras();
     }
@@ -1324,19 +1389,40 @@ async function handleProfileSave(event) {
 }
 
 // ---------- Firebase Bootstrap ----------
-async function loadFirebaseFriends(db, fsMod) {
+function subscribeFirebaseUsers(db, fsMod) {
+  if (state.unsubscribeUsers) {
+    state.unsubscribeUsers();
+    state.unsubscribeUsers = null;
+  }
   if (!state.user) {
     state.friends = [];
+    state.usersByUid = {};
     return;
   }
-  try {
-    const snap = await fsMod.getDocs(fsMod.query(fsMod.collection(db, "users"), fsMod.limit(50)));
-    state.friends = snap.docs
-      .map((d) => ({ id: d.id, ...d.data() }))
-      .filter((u) => u.uid !== state.user?.uid);
-  } catch {
-    state.friends = [];
-  }
+  const usersQuery = fsMod.query(fsMod.collection(db, "users"), fsMod.limit(50));
+  state.unsubscribeUsers = fsMod.onSnapshot(
+    usersQuery,
+    (snap) => {
+      const nextMap = {};
+      const nextFriends = [];
+      snap.docs.forEach((d) => {
+        const data = { uid: d.id, ...d.data() };
+        nextMap[data.uid || d.id] = data;
+        if ((data.uid || d.id) !== state.user?.uid) {
+          nextFriends.push({ id: d.id, ...data });
+        }
+      });
+      state.usersByUid = nextMap;
+      state.friends = nextFriends;
+      if (state.user?.uid && nextMap[state.user.uid]) {
+        state.profile = { ...(state.profile || {}), ...nextMap[state.user.uid] };
+      }
+      renderAll();
+    },
+    () => {
+      state.friends = [];
+    }
+  );
 }
 
 async function initFirebaseMode(cfg) {
@@ -1370,6 +1456,7 @@ async function initFirebaseMode(cfg) {
                 photoURL: user.photoURL || "",
                 bio: ""
               };
+          state.usersByUid[user.uid] = { uid: user.uid, ...state.profile };
           const savedSnap = await fsMod.getDocs(fsMod.collection(db, "users", user.uid, "savedPosts"));
           state.saved = new Set(savedSnap.docs.map((d) => d.id));
         } catch {
@@ -1380,11 +1467,16 @@ async function initFirebaseMode(cfg) {
             bio: ""
           };
         }
-        await loadFirebaseFriends(db, fsMod);
+        subscribeFirebaseUsers(db, fsMod);
       } else {
+        if (state.unsubscribeUsers) {
+          state.unsubscribeUsers();
+          state.unsubscribeUsers = null;
+        }
         state.profile = null;
         state.saved = new Set();
         state.friends = [];
+        state.usersByUid = {};
       }
       renderAll();
     });
@@ -1429,6 +1521,9 @@ function renderAll() {
   renderUnreadCounts();
   renderProfileSummary();
   renderMainContent();
+  if ($("#lightboxModal") && !$("#lightboxModal").hidden && state.lightboxPostId) {
+    openLightbox(state.lightboxPostId);
+  }
 }
 
 // ---------- Event Listeners ----------
@@ -1440,7 +1535,7 @@ function bindEvents() {
     })
   );
 
-  $$("[data-view]").forEach((btn) =>
+  $$("button[data-view]").forEach((btn) =>
     btn.addEventListener("click", () => setView(btn.dataset.view))
   );
 
@@ -1963,6 +2058,7 @@ function bindEvents() {
       state.replyingTo = {
         threadId: thread.id,
         msgId: msg.id,
+        senderUid: msg.senderUid || (msg.from === "outgoing" ? state.user?.uid : thread.uid) || "",
         senderName: msg.senderName || thread.name,
         text: msg.text || "Photo"
       };

@@ -5,10 +5,10 @@
   "description": "SaySeone — share little moments with your people.",
   "scripts": {
     "dev": "node server.js",
-    "build": "node --check server.js && node --check api/cloudinary-signature.js",
+    "build": "node --check server.js && node --check api/cloudinary-signature.js && node --check api/firebase-config.js && node scripts/build-static.js",
     "start": "node server.js",
     "test": "node --test lib/sayseone-core.test.mjs",
-    "lint": "node --check server.js && node --check api/cloudinary-signature.js"
+    "lint": "node --check server.js && node --check api/cloudinary-signature.js && node --check api/firebase-config.js"
   },
   "dependencies": {
     "express": "^5.3.0"
