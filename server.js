@@ -29,6 +29,29 @@ app.get("/app.js", (_req, res) => {
   res.sendFile(path.join(__dirname, "app.js"));
 });
 
+app.get("/manifest.webmanifest", (_req, res) => {
+  res.type("application/manifest+json");
+  res.sendFile(path.join(__dirname, "manifest.webmanifest"));
+});
+
+app.get("/sw.js", (_req, res) => {
+  res.setHeader("Service-Worker-Allowed", "/");
+  res.sendFile(path.join(__dirname, "sw.js"));
+});
+
+app.get(
+  [
+    "/icon.svg",
+    "/pwa-192x192.png",
+    "/pwa-512x512.png",
+    "/pwa-maskable-512x512.png",
+    "/apple-touch-icon.png"
+  ],
+  (req, res) => {
+    res.sendFile(path.join(__dirname, req.path.slice(1)));
+  }
+);
+
 app.get(["/", "/index.html"], (_req, res) => {
   res.sendFile(path.join(__dirname, "index.html"));
 });

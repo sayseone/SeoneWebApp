@@ -2,19 +2,26 @@
 <html lang="en" class="dark">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#000000">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="SaySeone">
   <meta name="description" content="SaySeone — share little moments with your friends.">
   <meta property="og:title" content="SaySeone">
   <meta property="og:description" content="SaySeone — share little moments with your friends.">
   <title>SaySeone</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@500;600;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.7.2/css/all.min.css" referrerpolicy="no-referrer">
   <link rel="stylesheet" href="/style.css">
 </head>
-<body data-view="home">
+<body data-view="home" data-mobile-chat="false" data-friend-profile="false">
   <div class="app-shell">
     <!-- Left Sidebar -->
     <aside class="sidebar" aria-label="Primary sidebar">
@@ -42,6 +49,7 @@
         <button class="nav-item" type="button" data-view="activity">
           <span class="nav-icon"><i class="fa-regular fa-heart" aria-hidden="true"></i></span>
           <span>Activity</span>
+          <span class="nav-count" id="navActivityCount" hidden>0</span>
         </button>
         <button class="nav-item" type="button" data-view="profile">
           <span class="nav-icon"><i class="fa-regular fa-circle-user" aria-hidden="true"></i></span>
@@ -64,6 +72,10 @@
             <span id="sidebarUserHandle">Not signed in</span>
           </div>
         </div>
+        <button class="nav-item nav-install" id="installAppSidebarBtn" type="button" hidden aria-label="Install SaySeone app">
+          <span class="nav-icon"><i class="fa-solid fa-download" aria-hidden="true"></i></span>
+          <span>Install app</span>
+        </button>
         <button class="nav-item nav-signout" id="signoutBtn" type="button">
           <span class="nav-icon"><i class="fa-solid fa-arrow-right-from-bracket" aria-hidden="true"></i></span>
           <span id="authButtonLabel">Sign in</span>
@@ -120,16 +132,50 @@
             <h1 id="feedTitle">Activity</h1>
             <p id="feedSubtitle"></p>
           </div>
-          <button class="ghost-button" id="refreshBtn" type="button">
-            <i class="fa-solid fa-rotate-right" aria-hidden="true"></i>
-            <span>Refresh</span>
-          </button>
+          <div class="view-header-actions">
+            <button class="ghost-button compact" id="alertsToggleBtn" type="button" aria-label="Toggle notification alerts">
+              <i class="fa-regular fa-bell" aria-hidden="true"></i>
+              <span id="alertsToggleLabel">Enable alerts</span>
+            </button>
+            <button class="ghost-button" id="refreshBtn" type="button">
+              <i class="fa-solid fa-rotate-right" aria-hidden="true"></i>
+              <span>Refresh</span>
+            </button>
+          </div>
         </div>
+
+        <!-- Profile Header -->
+        <header class="view-header profile-top-header" id="profileHeader" hidden>
+          <div class="profile-header-id">
+            <button class="icon-button subtle" id="profileBackBtn" type="button" aria-label="Back" title="Back" hidden>
+              <i class="fa-solid fa-chevron-left" aria-hidden="true"></i>
+            </button>
+            <h1 class="profile-header-desktop-title" id="profileHeaderDesktopTitle">Profile</h1>
+            <h1 class="profile-header-mobile-title" id="profileHeaderUsername">@guest</h1>
+          </div>
+          <div class="profile-header-actions">
+            <button class="icon-button subtle" id="alertsProfileBtn" type="button" aria-label="Toggle notification alerts" title="Notification alerts" hidden>
+              <i class="fa-regular fa-bell" aria-hidden="true"></i>
+            </button>
+            <button class="icon-button subtle" id="installAppProfileBtn" type="button" aria-label="Install SaySeone app" title="Install app" hidden>
+              <i class="fa-solid fa-download" aria-hidden="true"></i>
+            </button>
+            <button class="icon-button subtle" id="profileHeaderCreateBtn" type="button" aria-label="Create post" title="New post">
+              <i class="fa-regular fa-square-plus" aria-hidden="true"></i>
+            </button>
+            <button class="icon-button subtle" id="profileHeaderEditBtn" type="button" aria-label="Edit profile" title="Edit profile" hidden>
+              <i class="fa-regular fa-pen-to-square" aria-hidden="true"></i>
+            </button>
+            <button class="icon-button subtle" id="profileHeaderAuthBtn" type="button" aria-label="Account" title="Account">
+              <i class="fa-solid fa-arrow-right-from-bracket" aria-hidden="true"></i>
+            </button>
+          </div>
+        </header>
 
         <!-- Profile Page -->
         <section class="profile-hero" id="profileHero" hidden aria-label="Profile">
           <div class="profile-hero-top">
-            <button class="profile-avatar-btn" id="profileHeroAvatarBtn" type="button" aria-label="Change profile photo">
+            <button class="profile-avatar-btn" id="profileHeroAvatarBtn" type="button" aria-label="Profile photo">
               <span class="avatar avatar-xl" id="profileHeroAvatar">G</span>
               <span class="profile-avatar-edit-badge" id="profileAvatarBadge" hidden>
                 <i class="fa-solid fa-camera" aria-hidden="true"></i>
@@ -140,6 +186,9 @@
               <div class="profile-title-row">
                 <h1 id="profileHeroUsername">@guest</h1>
                 <div class="profile-hero-actions">
+                  <button class="primary-button compact" id="profileFriendBtn" type="button" hidden>Add friend</button>
+                  <button class="secondary-button compact" id="profileDeclineFriendBtn" type="button" hidden>Decline</button>
+                  <button class="secondary-button compact" id="profileMessageBtn" type="button" hidden>Message</button>
                   <button class="secondary-button" id="profileEditBtn" type="button" hidden>Edit profile</button>
                   <button class="primary-button compact" id="profileSignInBtn" type="button" hidden>Sign in</button>
                   <button class="secondary-button" id="profileShareBtn" type="button">Share</button>
@@ -150,9 +199,9 @@
               </div>
 
               <div class="profile-counters">
-                <div><strong id="profilePostCount">0</strong><span id="profilePostLabel">posts</span></div>
+                <button class="counter-btn" id="profilePostsBtn" type="button"><strong id="profilePostCount">0</strong><span id="profilePostLabel">posts</span></button>
                 <button class="counter-btn" id="profileFriendsBtn" type="button"><strong id="profileFriendsCount">0</strong><span id="profileFriendsLabel">friends</span></button>
-                <div><strong id="profileSavedCount">0</strong><span>saved</span></div>
+                <button class="counter-btn" id="profileSavedBtn" type="button"><strong id="profileSavedCount">0</strong><span>saved</span></button>
               </div>
 
               <div class="profile-bio-block">
@@ -195,16 +244,7 @@
                 <input id="threadSearchInput" type="search" placeholder="Search conversations" aria-label="Search conversations">
               </div>
 
-              <div class="inbox-note-bar">
-                <button class="inbox-note-btn" id="editOwnNoteBtn" type="button" aria-label="Update your note">
-                  <span class="avatar avatar-small" id="noteOwnAvatar">Y</span>
-                  <span class="inbox-note-copy">
-                    <strong>Your note</strong>
-                    <span id="ownNoteText">Share a quick thought…</span>
-                  </span>
-                  <i class="fa-regular fa-note-sticky" aria-hidden="true"></i>
-                </button>
-              </div>
+              <div class="notes-strip" id="notesStrip" aria-label="Friends notes"></div>
 
               <div class="inbox-list" id="inboxList" role="list" aria-label="Conversations"></div>
             </div>
@@ -225,11 +265,13 @@
                   <button class="icon-button subtle mobile-chat-back" id="chatBackBtn" type="button" aria-label="Back to messages">
                     <i class="fa-solid fa-chevron-left" aria-hidden="true"></i>
                   </button>
-                  <span class="avatar avatar-small" id="chatThreadAvatar">F</span>
-                  <div class="chat-head-meta">
-                    <strong id="chatThreadName">Friend</strong>
-                    <span id="chatThreadSub">@username</span>
-                  </div>
+                  <button class="chat-head-profile-btn" id="chatThreadProfileBtn" type="button" aria-label="View friend profile">
+                    <span class="avatar avatar-small" id="chatThreadAvatar">F</span>
+                    <span class="chat-head-meta">
+                      <strong id="chatThreadName">Friend</strong>
+                      <span id="chatThreadSub">@username</span>
+                    </span>
+                  </button>
                   <button class="icon-button subtle danger" id="deleteThreadBtn" type="button" aria-label="Delete conversation" title="Delete conversation">
                     <i class="fa-regular fa-trash-can" aria-hidden="true"></i>
                   </button>
@@ -296,12 +338,14 @@
     </button>
     <button class="mobile-nav-item" type="button" data-view="messages" aria-label="Messages">
       <i class="fa-regular fa-paper-plane" aria-hidden="true"></i>
+      <span class="mobile-nav-badge" id="mobileUnreadBadge" hidden>0</span>
     </button>
     <button class="mobile-nav-item create-mobile" id="newPostMobile" type="button" aria-label="Create post">
       <i class="fa-solid fa-plus" aria-hidden="true"></i>
     </button>
     <button class="mobile-nav-item" type="button" data-view="activity" aria-label="Activity">
       <i class="fa-regular fa-heart" aria-hidden="true"></i>
+      <span class="mobile-nav-badge" id="mobileActivityBadge" hidden>0</span>
     </button>
     <button class="mobile-nav-item" type="button" data-view="profile" aria-label="Profile">
       <i class="fa-regular fa-circle-user" aria-hidden="true"></i>
@@ -363,7 +407,24 @@
         </label>
 
         <div id="imagePreview" class="image-preview" hidden>
-          <img id="previewImage" alt="Selected photo preview">
+          <div class="crop-stage" id="cropStage">
+            <img id="previewImage" alt="Selected photo preview" draggable="false">
+            <div class="crop-guides" aria-hidden="true"></div>
+          </div>
+          <div class="crop-controls">
+            <div class="aspect-strip" id="aspectStrip" aria-label="Aspect ratio">
+              <button class="filter-chip active" type="button" data-aspect="original">Original</button>
+              <button class="filter-chip" type="button" data-aspect="1:1">1:1</button>
+              <button class="filter-chip" type="button" data-aspect="4:5">4:5</button>
+              <button class="filter-chip" type="button" data-aspect="16:9">16:9</button>
+              <button class="filter-chip" type="button" data-aspect="9:16" hidden>9:16</button>
+            </div>
+            <div class="crop-zoom-row">
+              <i class="fa-solid fa-magnifying-glass-plus" aria-hidden="true"></i>
+              <input id="cropZoomInput" type="range" min="1" max="2.5" step="0.05" value="1" aria-label="Zoom photo">
+              <button class="ghost-button compact" id="cropResetBtn" type="button">Reset</button>
+            </div>
+          </div>
           <div class="filter-strip" id="filterStrip" aria-label="Photo filters">
             <button class="filter-chip active" type="button" data-filter="none">Original</button>
             <button class="filter-chip" type="button" data-filter="warm">Warm</button>
@@ -415,35 +476,74 @@
 
   <!-- Story Viewer Modal -->
   <div class="modal-backdrop story-backdrop" id="storyModal" hidden>
-    <section class="story-viewer" role="dialog" aria-modal="true" aria-label="Story viewer">
-      <div class="story-progress-bars" id="storyProgressBars"></div>
-      <div class="story-viewer-head">
-        <div class="story-viewer-author">
-          <span class="avatar avatar-small" id="storyViewerAvatar">Y</span>
-          <div>
-            <strong id="storyViewerName">Friend</strong>
-            <span id="storyViewerTime">Just now</span>
+    <div class="story-viewer-shell">
+      <button class="story-nav-outside prev" id="storyPrevBtn" type="button" aria-label="Previous story">
+        <i class="fa-solid fa-chevron-left" aria-hidden="true"></i>
+      </button>
+      <section class="story-viewer" id="storyViewer" role="dialog" aria-modal="true" aria-label="Story viewer">
+        <div class="story-top-scrim">
+          <div class="story-progress-bars" id="storyProgressBars"></div>
+          <div class="story-viewer-head">
+            <div class="story-viewer-author">
+              <span class="avatar avatar-small" id="storyViewerAvatar">Y</span>
+              <div class="story-author-meta">
+                <div class="story-author-line">
+                  <strong id="storyViewerName">Friend</strong>
+                  <span class="story-paused-tag" id="storyPausedTag" hidden>Paused</span>
+                </div>
+                <span class="story-author-sub" id="storyViewerTime">Just now</span>
+              </div>
+            </div>
+            <div class="story-viewer-controls">
+              <button class="story-ctrl-btn" id="storyPauseBtn" type="button" aria-label="Pause story" title="Pause or resume">
+                <i class="fa-solid fa-pause" aria-hidden="true"></i>
+              </button>
+              <button class="story-ctrl-btn danger" id="storyDeleteBtn" type="button" hidden aria-label="Delete story" title="Delete story">
+                <i class="fa-regular fa-trash-can" aria-hidden="true"></i>
+              </button>
+              <button class="story-ctrl-btn" type="button" data-close="storyModal" aria-label="Close story" title="Close">
+                <i class="fa-solid fa-xmark" aria-hidden="true"></i>
+              </button>
+            </div>
           </div>
         </div>
-        <button class="modal-close" type="button" data-close="storyModal" aria-label="Close story">×</button>
-      </div>
-      <div class="story-viewer-media">
-        <img id="storyViewerImg" alt="Story">
-        <button class="story-nav prev" id="storyPrevBtn" type="button" aria-label="Previous story">
-          <i class="fa-solid fa-chevron-left" aria-hidden="true"></i>
-        </button>
-        <button class="story-nav next" id="storyNextBtn" type="button" aria-label="Next story">
-          <i class="fa-solid fa-chevron-right" aria-hidden="true"></i>
-        </button>
-        <p class="story-viewer-caption" id="storyViewerCaption"></p>
-      </div>
-      <form class="story-reply-form" id="storyReplyForm">
-        <input id="storyReplyInput" type="text" placeholder="Reply to story…" autocomplete="off" aria-label="Reply to story">
-        <button type="submit" aria-label="Send story reply">
-          <i class="fa-solid fa-paper-plane" aria-hidden="true"></i>
-        </button>
-      </form>
-    </section>
+
+        <div class="story-viewer-media" id="storyMediaStage">
+          <img id="storyViewerImg" alt="Story" referrerpolicy="no-referrer">
+          <div class="story-tap-zones">
+            <div class="story-tap-zone prev" id="storyTapPrev" aria-hidden="true"></div>
+            <div class="story-tap-zone next" id="storyTapNext" aria-hidden="true"></div>
+          </div>
+          <p class="story-viewer-caption" id="storyViewerCaption" hidden></p>
+        </div>
+
+        <div class="story-viewer-footer">
+          <div id="storyReplyPanel">
+            <div class="story-quick-reactions" aria-label="Quick reactions">
+              <button type="button" class="story-react-btn" data-story-react="❤️" aria-label="React with heart">❤️</button>
+              <button type="button" class="story-react-btn" data-story-react="🔥" aria-label="React with fire">🔥</button>
+              <button type="button" class="story-react-btn" data-story-react="😂" aria-label="React with laugh">😂</button>
+              <button type="button" class="story-react-btn" data-story-react="👏" aria-label="React with clap">👏</button>
+            </div>
+            <form class="story-reply-form" id="storyReplyForm">
+              <input id="storyReplyInput" type="text" maxlength="500" placeholder="Reply to story…" autocomplete="off" aria-label="Reply to story">
+              <button type="submit" aria-label="Send story reply">
+                <i class="fa-solid fa-paper-plane" aria-hidden="true"></i>
+              </button>
+            </form>
+          </div>
+          <div class="story-owner-bar" id="storyOwnerBar" hidden>
+            <span class="story-owner-info" id="storyOwnerInfo">Your story · Active 24h</span>
+            <div class="story-owner-actions">
+              <button class="secondary-button compact" id="storyOwnerAddBtn" type="button">Add photo</button>
+            </div>
+          </div>
+        </div>
+      </section>
+      <button class="story-nav-outside next" id="storyNextBtn" type="button" aria-label="Next story">
+        <i class="fa-solid fa-chevron-right" aria-hidden="true"></i>
+      </button>
+    </div>
   </div>
 
   <!-- Post Lightbox Modal -->
@@ -532,11 +632,12 @@
     <section class="modal small-modal" role="dialog" aria-modal="true" aria-labelledby="newMessageModalTitle">
       <button class="modal-close" type="button" data-close="newMessageModal" aria-label="Close">×</button>
       <h2 id="newMessageModalTitle">New message</h2>
-      <p class="modal-description">Choose a friend or enter a username to start chatting.</p>
+      <p class="modal-description">Pick a friend or search by @username to start a conversation.</p>
       <form id="customChatForm" class="custom-chat-form">
-        <input id="customChatInput" type="text" maxlength="40" placeholder="Friend name or @username" aria-label="Friend name or username">
+        <input id="customChatInput" type="text" maxlength="40" placeholder="Search friend or @username" aria-label="Friend name or username">
         <button class="primary-button compact" type="submit">Chat</button>
       </form>
+      <p class="form-error" id="newMessageError" role="alert"></p>
       <div class="member-pick-list" id="memberPickList"></div>
     </section>
   </div>
@@ -568,6 +669,44 @@
       <button type="button" data-msg-action="save"><i class="fa-regular fa-copy" aria-hidden="true"></i> Copy</button>
       <button type="button" data-msg-action="delete" class="danger"><i class="fa-regular fa-trash-can" aria-hidden="true"></i> Delete</button>
     </div>
+  </div>
+
+  <!-- Share Post Sheet Modal -->
+  <div class="modal-backdrop" id="shareModal" hidden>
+    <section class="modal small-modal" role="dialog" aria-modal="true" aria-labelledby="shareModalTitle">
+      <button class="modal-close" type="button" data-close="shareModal" aria-label="Close">×</button>
+      <h2 id="shareModalTitle">Send post</h2>
+      <div class="share-post-preview" id="sharePostPreview"></div>
+      <div class="inbox-search share-search-wrap">
+        <i class="fa-solid fa-magnifying-glass" aria-hidden="true"></i>
+        <input id="shareSearchInput" type="search" placeholder="Search friends" aria-label="Search friends to share with">
+      </div>
+      <div class="member-pick-list" id="shareFriendList"></div>
+      <div class="modal-btn-row share-footer-row">
+        <button class="secondary-button full-width" id="shareCopyLinkBtn" type="button">
+          <i class="fa-regular fa-copy" aria-hidden="true"></i>
+          <span>Copy post link</span>
+        </button>
+      </div>
+    </section>
+  </div>
+
+  <!-- Install SaySeone Guide Modal (iOS / Desktop Browser Fallback) -->
+  <div class="modal-backdrop" id="installModal" hidden>
+    <section class="modal small-modal" role="dialog" aria-modal="true" aria-labelledby="installModalTitle">
+      <button class="modal-close" type="button" data-close="installModal" aria-label="Close">×</button>
+      <h2 id="installModalTitle">Install SaySeone</h2>
+      <p class="modal-description" id="installModalDescription">Add SaySeone to your home screen for full-screen mobile use.</p>
+      <div class="install-steps" id="installModalSteps"></div>
+      <div class="modal-btn-row">
+        <button class="primary-button full-width" type="button" data-close="installModal">Got it</button>
+      </div>
+    </section>
+  </div>
+
+  <div class="offline-banner" id="offlineBanner" role="status" aria-live="polite" hidden>
+    <span class="offline-dot" aria-hidden="true"></span>
+    <span>Offline mode — showing cached content</span>
   </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>

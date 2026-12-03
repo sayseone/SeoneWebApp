@@ -7,7 +7,18 @@ const outDir = path.join(rootDir, "dist");
 fs.rmSync(outDir, { recursive: true, force: true });
 fs.mkdirSync(path.join(outDir, "lib"), { recursive: true });
 
-for (const file of ["index.html", "style.css", "app.js"]) {
+for (const file of [
+  "index.html",
+  "style.css",
+  "app.js",
+  "manifest.webmanifest",
+  "sw.js",
+  "icon.svg",
+  "pwa-192x192.png",
+  "pwa-512x512.png",
+  "pwa-maskable-512x512.png",
+  "apple-touch-icon.png"
+]) {
   fs.copyFileSync(path.join(rootDir, file), path.join(outDir, file));
 }
 
