@@ -44,7 +44,10 @@ import {
   isSameMessageGroup,
   isSingleEmojiMessage,
   linkifyTextSegments,
-  computeVoiceWaveformBars
+  computeVoiceWaveformBars,
+  mergeRealtimeMessages,
+  reconcileThreadsWithCache,
+  shouldAutoScrollChat
 } from "/lib/sayseone-core.js";
 import { createCallController } from "/lib/sayseone-rtc.js";
 
@@ -67,6 +70,7 @@ const state = {
   seenStoryIds: new Set(),
   notesByUid: {},
   threads: [],
+  messagesByThreadId: {},
   saved: new Set(),
   myNote: "",
   view: "home",
@@ -75,6 +79,8 @@ const state = {
   profileTab: "posts",
   activeThreadId: null,
   activeMessagesThreadId: null,
+  activeDocThreadId: null,
+  forceScrollChatToBottom: false,
   threadSearch: "",
   replyingTo: null,
   popoverTarget: null,
@@ -144,6 +150,7 @@ const state = {
   unsubscribeStories: null,
   unsubscribeConversations: null,
   unsubscribeActiveMessages: null,
+  unsubscribeActiveThreadDoc: null,
   unsubscribeNotes: null,
   commentUnsubscribes: new Map(),
   seededCommentPosts: new Set(),
@@ -174,6 +181,15 @@ const state = {
 };
 
 // ---------- Helpers ----------
+function readDocData(snapDoc) {
+  if (!snapDoc || typeof snapDoc.data !== "function") return {};
+  try {
+    return snapDoc.data({ serverTimestamps: "estimate" }) || {};
+  } catch {
+    return snapDoc.data() || {};
+  }
+}
+
 function escapeHtml(value = "") {
   return String(value).replace(/[&<>"']/g, (char) => ({
     "&": "&amp;",
@@ -779,6 +795,9 @@ function setView(nextView, { mobilePane } = {}) {
     }
   }
   syncShellState();
+  if (nextView === "messages" && state.mode === "firebase" && state.firebase && state.user && state.activeThreadId) {
+    subscribeActiveThreadMessages(state.firebase.db, state.firebase.mods, state.activeThreadId);
+  }
   renderAll();
   if (nextView !== "messages") {
     window.scrollTo({ top: 0, behavior: "smooth" });
@@ -2091,8 +2110,12 @@ async function markThreadAsRead(thread) {
   saveUserExtras();
 
   if (state.mode === "firebase" && state.firebase && state.user) {
-    if (thread._markingRead) return;
+    if (thread._markingRead) {
+      thread._needsMarkReadRetry = true;
+      return;
+    }
     thread._markingRead = true;
+    thread._needsMarkReadRetry = false;
     try {
       const { db, mods } = state.firebase;
       await mods.updateDoc(mods.doc(db, "conversations", thread.id), {
@@ -2103,6 +2126,13 @@ async function markThreadAsRead(thread) {
       // Ignore read-receipt failure if offline or rules block
     } finally {
       thread._markingRead = false;
+      if (thread._needsMarkReadRetry) {
+        thread._needsMarkReadRetry = false;
+        const latest = state.threads.find((t) => t.id === thread.id);
+        if (latest && isThreadUnread(latest, currentUid)) {
+          markThreadAsRead(latest);
+        }
+      }
     }
   }
 }
@@ -2496,11 +2526,16 @@ function updateChatScrollBottomButton() {
 
 function renderChatThread() {
   const thread = state.threads.find((t) => t.id === state.activeThreadId);
+  const msgContainer = $("#chatMessages");
   if (!thread) {
     $("#chatEmptyState").hidden = false;
     $("#chatActiveWrap").hidden = true;
     if ($("#chatDetailsDrawer")) $("#chatDetailsDrawer").hidden = true;
     if ($("#chatScrollBottomBtn")) $("#chatScrollBottomBtn").hidden = true;
+    if (msgContainer) {
+      delete msgContainer.dataset.renderedThreadId;
+      delete msgContainer.dataset.renderSignature;
+    }
     return;
   }
   $("#chatEmptyState").hidden = true;
@@ -2563,7 +2598,6 @@ function renderChatThread() {
     $("#replyPreviewBar").hidden = true;
   }
 
-  const msgContainer = $("#chatMessages");
   const partnerAvatarHtml = partner.photoURL
     ? `<img src="${escapeHtml(partner.photoURL)}" alt="" referrerpolicy="no-referrer">`
     : escapeHtml(initials(partner.displayName));
@@ -2575,7 +2609,19 @@ function renderChatThread() {
       </div>`
     : "";
 
+  const isThreadChanged = msgContainer.dataset.renderedThreadId !== thread.id;
+  const wasNearBottom = msgContainer.scrollHeight - msgContainer.scrollTop - msgContainer.clientHeight < 140;
+  const prevScrollTop = msgContainer.scrollTop;
+  const autoScroll = shouldAutoScrollChat({
+    isThreadChanged,
+    wasNearBottom,
+    forceScroll: state.forceScrollChatToBottom
+  });
+  state.forceScrollChatToBottom = false;
+
   if (!msgs.length && !partnerTyping) {
+    msgContainer.dataset.renderedThreadId = thread.id;
+    msgContainer.dataset.renderSignature = `${thread.id}:empty:${partner.displayName}:${partner.photoURL}`;
     msgContainer.innerHTML = `
       <div class="chat-thread-starter">
         <span class="avatar avatar-large">${partnerAvatarHtml}</span>
@@ -2596,6 +2642,28 @@ function renderChatThread() {
     }
   }
   const readStatus = getLastOutgoingReadStatus(thread, currentUid, partnerUid);
+  const renderSignature = [
+    thread.id,
+    partner.displayName,
+    partner.photoURL,
+    partnerTyping ? "1" : "0",
+    readStatus,
+    msgs
+      .map(
+        (m) =>
+          `${m.id}:${m.text || ""}:${timestampToMs(m.createdAt)}:${m.imageURL || ""}:${m.audioURL || ""}:${m.fileURL || ""}:${JSON.stringify(m.reactions || [])}`
+      )
+      .join("|")
+  ].join("::");
+
+  if (!isThreadChanged && msgContainer.dataset.renderSignature === renderSignature) {
+    updateVoicePlaybackDom();
+    if (autoScroll) {
+      msgContainer.scrollTop = msgContainer.scrollHeight;
+    }
+    updateChatScrollBottomButton();
+    return;
+  }
 
   let prevDayLabel = "";
   const streamHtml = msgs
@@ -2783,18 +2851,25 @@ function renderChatThread() {
     })
     .join("");
 
+  msgContainer.dataset.renderedThreadId = thread.id;
+  msgContainer.dataset.renderSignature = renderSignature;
   msgContainer.innerHTML = streamHtml + typingHtml;
   const scrollToBottomNow = () => {
     msgContainer.scrollTop = msgContainer.scrollHeight;
     updateChatScrollBottomButton();
   };
-  scrollToBottomNow();
-  requestAnimationFrame(scrollToBottomNow);
-  msgContainer.querySelectorAll("img").forEach((img) => {
-    if (!img.complete) {
-      img.addEventListener("load", scrollToBottomNow, { once: true });
-    }
-  });
+  if (autoScroll) {
+    scrollToBottomNow();
+    requestAnimationFrame(scrollToBottomNow);
+    msgContainer.querySelectorAll("img").forEach((img) => {
+      if (!img.complete) {
+        img.addEventListener("load", scrollToBottomNow, { once: true });
+      }
+    });
+  } else {
+    msgContainer.scrollTop = prevScrollTop;
+    updateChatScrollBottomButton();
+  }
   updateVoicePlaybackDom();
 }
 
@@ -2839,13 +2914,13 @@ async function startOrOpenThread(
           hiddenFor: {},
           typing: {}
         });
-      } else if (snap.data()?.hiddenFor?.[state.user.uid]) {
+      } else if (readDocData(snap)?.hiddenFor?.[state.user.uid]) {
         await mods.updateDoc(convRef, {
           [`hiddenFor.${state.user.uid}`]: 0
         });
       }
       if (!thread) {
-        const docData = snap.exists() ? snap.data() : {};
+        const docData = snap.exists() ? readDocData(snap) : {};
         thread = {
           id: threadId,
           uid,
@@ -2862,7 +2937,8 @@ async function startOrOpenThread(
           hiddenFor: { ...(docData.hiddenFor || {}), [state.user.uid]: 0 },
           typing: docData.typing || {},
           pinnedMessageId: docData.pinnedMessageId || null,
-          messages: []
+          _hydratedFallback: true,
+          messages: state.messagesByThreadId[threadId] || []
         };
         state.threads.unshift(thread);
       } else {
@@ -3680,11 +3756,13 @@ function startCallForActiveThread(type = "audio") {
 let convHydrationSeq = 0;
 
 function clearUserFirebaseSubscriptions() {
+  convHydrationSeq += 1;
   [
     "unsubscribeUsers",
     "unsubscribeFriendships",
     "unsubscribeConversations",
     "unsubscribeActiveMessages",
+    "unsubscribeActiveThreadDoc",
     "unsubscribeNotes"
   ].forEach((key) => {
     if (state[key]) {
@@ -3694,6 +3772,8 @@ function clearUserFirebaseSubscriptions() {
   });
   callCtrl.clearCallSubscriptions();
   state.activeMessagesThreadId = null;
+  state.activeDocThreadId = null;
+  state.messagesByThreadId = {};
   state.alerts.seeded = { messages: false, requests: false, likes: false };
   state.alerts.seenMsgKeys.clear();
   state.alerts.seenRequestIds.clear();
@@ -3736,11 +3816,12 @@ async function hydrateFallbackThreads(db, fsMod, myUid, primaryThreads, seq) {
   snaps.forEach((res) => {
     if (res.status !== "fulfilled" || !res.value?.exists()) return;
     const snapDoc = res.value;
-    const data = snapDoc.data();
+    const data = readDocData(snapDoc);
     if (!Array.isArray(data?.participants) || !data.participants.includes(myUid)) return;
     if (shouldHideThreadForUser(data, myUid)) return;
     const partnerUid = getPartnerUidFromThread(data, myUid);
     const partner = resolveAuthor(partnerUid, {});
+    const cachedMsgs = state.messagesByThreadId[snapDoc.id] || prevMsgs.get(snapDoc.id) || [];
     fallbackThreads.push({
       id: snapDoc.id,
       uid: partnerUid,
@@ -3748,7 +3829,8 @@ async function hydrateFallbackThreads(db, fsMod, myUid, primaryThreads, seq) {
       username: partner.username,
       photoURL: partner.photoURL,
       ...data,
-      messages: prevMsgs.get(snapDoc.id) || []
+      _hydratedFallback: true,
+      messages: mergeRealtimeMessages(cachedMsgs, prevMsgs.get(snapDoc.id) || [], myUid)
     });
   });
 
@@ -3757,7 +3839,7 @@ async function hydrateFallbackThreads(db, fsMod, myUid, primaryThreads, seq) {
   state.threads = merged;
   if (state.activeThreadId && merged.some((t) => t.id === state.activeThreadId)) {
     subscribeActiveThreadMessages(db, fsMod, state.activeThreadId);
-  } else if (!state.activeThreadId && merged.length) {
+  } else if (merged.length) {
     state.activeThreadId = merged[0].id;
     subscribeActiveThreadMessages(db, fsMod, state.activeThreadId);
   }
@@ -3857,8 +3939,77 @@ function subscribeFirebaseUsers(db, fsMod) {
   );
 }
 
+function subscribeActiveThreadDoc(db, fsMod, threadId) {
+  if (!threadId || !state.user) return;
+  if (state.activeDocThreadId === threadId && state.unsubscribeActiveThreadDoc) return;
+  if (state.unsubscribeActiveThreadDoc) {
+    state.unsubscribeActiveThreadDoc();
+    state.unsubscribeActiveThreadDoc = null;
+  }
+  state.activeDocThreadId = threadId;
+  const convRef = fsMod.doc(db, "conversations", threadId);
+  state.unsubscribeActiveThreadDoc = fsMod.onSnapshot(
+    convRef,
+    (snapDoc) => {
+      if (!state.user || state.activeDocThreadId !== threadId) return;
+      if (!snapDoc.exists()) return;
+      const myUid = state.user.uid;
+      const data = readDocData(snapDoc);
+      if (!Array.isArray(data?.participants) || !data.participants.includes(myUid)) return;
+      if (shouldHideThreadForUser(data, myUid)) return;
+
+      const partnerUid = getPartnerUidFromThread(data, myUid);
+      const partner = resolveAuthor(partnerUid, {});
+      const idx = state.threads.findIndex((t) => t.id === threadId);
+      const prevThread = idx >= 0 ? state.threads[idx] : null;
+      const cachedMsgs = state.messagesByThreadId[threadId] || prevThread?.messages || [];
+
+      const updated = {
+        ...(prevThread || {}),
+        id: threadId,
+        uid: partnerUid,
+        name: partner.displayName,
+        username: partner.username,
+        photoURL: partner.photoURL,
+        ...data,
+        _hydratedFallback: prevThread?._hydratedFallback ?? (idx < 0),
+        messages: mergeRealtimeMessages(cachedMsgs, prevThread?.messages || [], myUid)
+      };
+      if (prevThread?._markingRead) {
+        updated._markingRead = true;
+        updated.unreadCounts = { ...(updated.unreadCounts || {}), [myUid]: 0 };
+        if (timestampToMs(prevThread.lastReadAt?.[myUid]) > timestampToMs(updated.lastReadAt?.[myUid])) {
+          updated.lastReadAt = {
+            ...(updated.lastReadAt || {}),
+            [myUid]: prevThread.lastReadAt[myUid]
+          };
+        }
+      }
+
+      if (idx >= 0) {
+        state.threads[idx] = updated;
+      } else {
+        state.threads.unshift(updated);
+      }
+      state.threads.sort((a, b) => timestampToMs(b.lastAt) - timestampToMs(a.lastAt));
+
+      saveUserExtras();
+      renderUnreadCounts();
+      if (state.view === "messages") {
+        renderMessagesView();
+      }
+    },
+    (err) => {
+      console.warn("Active conversation doc listener warning:", err?.message || err);
+      state.unsubscribeActiveThreadDoc = null;
+      state.activeDocThreadId = null;
+    }
+  );
+}
+
 function subscribeActiveThreadMessages(db, fsMod, threadId) {
   if (!threadId || !state.user) return;
+  subscribeActiveThreadDoc(db, fsMod, threadId);
   if (state.activeMessagesThreadId === threadId && state.unsubscribeActiveMessages) return;
   if (state.unsubscribeActiveMessages) {
     state.unsubscribeActiveMessages();
@@ -3867,22 +4018,27 @@ function subscribeActiveThreadMessages(db, fsMod, threadId) {
   state.activeMessagesThreadId = threadId;
   const msgQuery = fsMod.query(
     fsMod.collection(db, "conversations", threadId, "messages"),
-    fsMod.orderBy("createdAt", "asc"),
+    fsMod.orderBy("createdAt", "desc"),
     fsMod.limit(150)
   );
   state.unsubscribeActiveMessages = fsMod.onSnapshot(
     msgQuery,
     (snap) => {
-      const thread = state.threads.find((t) => t.id === threadId);
-      if (!thread) return;
-      thread.messages = snap.docs.map((d) => {
-        const data = d.data();
-        return {
+      if (!state.user || state.activeMessagesThreadId !== threadId) return;
+      const myUid = state.user.uid;
+      const serverMessages = snap.docs
+        .map((d) => ({
           id: d.id,
-          ...data,
-          from: data.senderUid === state.user?.uid ? "outgoing" : "incoming"
-        };
-      });
+          ...readDocData(d)
+        }))
+        .reverse();
+      const thread = state.threads.find((t) => t.id === threadId);
+      const existingMsgs = thread?.messages || state.messagesByThreadId[threadId] || [];
+      const merged = mergeRealtimeMessages(serverMessages, existingMsgs, myUid);
+      state.messagesByThreadId[threadId] = merged;
+      if (thread) {
+        thread.messages = merged;
+      }
       saveUserExtras();
       if (state.view === "messages" && state.activeThreadId === threadId) {
         renderMessagesView();
@@ -3891,6 +4047,8 @@ function subscribeActiveThreadMessages(db, fsMod, threadId) {
     },
     (err) => {
       console.warn("Could not listen to messages:", err?.message || err);
+      state.unsubscribeActiveMessages = null;
+      state.activeMessagesThreadId = null;
     }
   );
 }
@@ -3913,51 +4071,42 @@ function subscribeFirebaseConversations(db, fsMod) {
     (snap) => {
       convHydrationSeq += 1;
       const seq = convHydrationSeq;
-      const prevMap = new Map(state.threads.map((t) => [t.id, t]));
       const myUid = state.user?.uid;
-      const nextThreads = [];
+      const rawPrimary = [];
 
       snap.docs.forEach((d) => {
-        const data = d.data();
+        const data = readDocData(d);
         if (shouldHideThreadForUser(data, myUid)) return;
-
         const partnerUid = getPartnerUidFromThread(data, myUid);
         const partner = resolveAuthor(partnerUid, {});
-        const prevThread = prevMap.get(d.id);
-        const threadObj = {
+        rawPrimary.push({
           id: d.id,
           uid: partnerUid,
           name: partner.displayName,
           username: partner.username,
           photoURL: partner.photoURL,
-          ...data,
-          messages: prevThread?.messages || []
-        };
-        if (prevThread?._markingRead) {
-          threadObj._markingRead = true;
-          threadObj.unreadCounts = { ...(threadObj.unreadCounts || {}), [myUid]: 0 };
-          if (timestampToMs(prevThread.lastReadAt?.[myUid]) > timestampToMs(threadObj.lastReadAt?.[myUid])) {
-            threadObj.lastReadAt = {
-              ...(threadObj.lastReadAt || {}),
-              [myUid]: prevThread.lastReadAt[myUid]
-            };
-          }
-        }
-        nextThreads.push(threadObj);
+          ...data
+        });
       });
 
-      nextThreads.sort((a, b) => timestampToMs(b.lastAt) - timestampToMs(a.lastAt));
-      state.threads = nextThreads;
+      const reconciled = reconcileThreadsWithCache({
+        primaryThreads: rawPrimary,
+        prevThreads: state.threads,
+        messagesByThreadId: state.messagesByThreadId,
+        activeThreadId: state.activeThreadId,
+        currentUid: myUid
+      });
+      state.threads = reconciled;
 
       if (!state.alerts.seeded.messages) {
-        nextThreads.forEach((t) => {
+        reconciled.forEach((t) => {
           if (isThreadUnread(t, myUid)) {
             state.alerts.seenMsgKeys.add(`${t.id}:${timestampToMs(t.lastAt)}`);
           }
         });
         state.alerts.seeded.messages = true;
       } else {
-        nextThreads.forEach((t) => {
+        reconciled.forEach((t) => {
           if (!isThreadUnread(t, myUid) || t.lastSenderUid === myUid || t.mutedBy?.[myUid]) return;
           const msgKey = `${t.id}:${timestampToMs(t.lastAt)}`;
           if (state.alerts.seenMsgKeys.has(msgKey)) return;
@@ -3981,10 +4130,10 @@ function subscribeFirebaseConversations(db, fsMod) {
         });
       }
 
-      if (state.activeThreadId && nextThreads.some((t) => t.id === state.activeThreadId)) {
+      if (state.activeThreadId) {
         subscribeActiveThreadMessages(db, fsMod, state.activeThreadId);
-      } else if (!state.activeThreadId && nextThreads.length) {
-        state.activeThreadId = nextThreads[0].id;
+      } else if (reconciled.length) {
+        state.activeThreadId = reconciled[0].id;
         subscribeActiveThreadMessages(db, fsMod, state.activeThreadId);
       }
 
@@ -3993,7 +4142,7 @@ function subscribeFirebaseConversations(db, fsMod) {
       if (state.view === "messages") {
         renderMessagesView();
       }
-      hydrateFallbackThreads(db, fsMod, myUid, nextThreads, seq);
+      hydrateFallbackThreads(db, fsMod, myUid, rawPrimary, seq);
     },
     (err) => {
       console.warn("Conversations listener warning:", err?.message || err);
@@ -4017,11 +4166,11 @@ function subscribeFirebaseNotes(db, fsMod) {
     (snap) => {
       const next = {};
       snap.docs.forEach((d) => {
-        next[d.id] = d.data();
+        next[d.id] = readDocData(d);
       });
       state.notesByUid = next;
       state.myNote = next[state.user?.uid]?.text || "";
-      if (state.view === "messages") renderMessagesView();
+      if (state.view === "messages") renderNotesStrip();
     },
     () => {}
   );
@@ -4042,7 +4191,7 @@ function subscribeFirebaseStories(db, fsMod) {
     (snap) => {
       const raw = snap.docs.map((d) => ({
         id: d.id,
-        ...d.data(),
+        ...readDocData(d),
         seen: state.seenStoryIds.has(d.id)
       }));
       state.stories = activeStoriesFilter(raw);
@@ -4143,7 +4292,7 @@ function syncCommentListeners(db, fsMod, posts) {
       (cSnap) => {
         const post = state.posts.find((p) => p.id === postId);
         if (!post) return;
-        const nextComments = cSnap.docs.map((c) => ({ id: c.id, ...c.data() }));
+        const nextComments = cSnap.docs.map((c) => ({ id: c.id, ...readDocData(c) }));
         post.comments = nextComments;
         post.commentCount = nextComments.length;
 
@@ -4190,7 +4339,7 @@ function syncCommentListeners(db, fsMod, posts) {
       const prevComments = new Map(state.posts.map((p) => [p.id, p.comments || []]));
       const nextPosts = snap.docs.map((d) => ({
         id: d.id,
-        ...d.data(),
+        ...readDocData(d),
         comments: prevComments.get(d.id) || []
       }));
       state.posts = nextPosts;
@@ -5365,10 +5514,12 @@ function bindEvents() {
     const input = $("#chatInput");
     const text = input.value.trim();
     if (!text) return;
+    input.value = "";
+    $("#chatForm")?.classList.remove("has-text");
     const res = await sendChatMessage({ text });
-    if (res.ok) {
-      input.value = "";
-      $("#chatForm")?.classList.remove("has-text");
+    if (!res.ok && !input.value) {
+      input.value = text;
+      $("#chatForm")?.classList.add("has-text");
     }
   });
 
@@ -5930,38 +6081,96 @@ async function sendChatMessage(
       openAuth("login");
       return { ok: false, error: "Sign in first to send messages." };
     }
-    try {
-      const { db, mods } = state.firebase;
-      await mods.addDoc(mods.collection(db, "conversations", thread.id, "messages"), {
-        ...docPayload,
-        createdAt: mods.serverTimestamp()
-      });
-      clearTimeout(state.typingMeta.clearTimer);
-      state.typingMeta.clearTimer = null;
-      state.typingMeta.lastSentAt = 0;
-      thread.typing = { ...(thread.typing || {}), [myUid]: 0 };
+    const { db, mods } = state.firebase;
+    const now = Date.now();
+    const msgRef = mods.doc(mods.collection(db, "conversations", thread.id, "messages"));
+    const msgId = msgRef.id;
+    const prevReplyingTo = state.replyingTo;
+    const optimisticMsg = {
+      id: msgId,
+      ...docPayload,
+      from: "outgoing",
+      createdAt: now,
+      clientCreatedAt: now,
+      _optimistic: true
+    };
 
-      const convUpdates = {
-        lastMessage: snippet,
-        lastSenderUid: myUid,
-        lastAt: mods.serverTimestamp(),
-        [`lastReadAt.${myUid}`]: mods.serverTimestamp(),
-        [`unreadCounts.${myUid}`]: 0,
-        [`hiddenFor.${myUid}`]: 0,
-        [`typing.${myUid}`]: 0
-      };
-      if (partnerUid && partnerUid !== myUid) {
-        convUpdates[`hiddenFor.${partnerUid}`] = 0;
-        convUpdates[`unreadCounts.${partnerUid}`] = mods.increment(1);
+    clearTimeout(state.typingMeta.clearTimer);
+    state.typingMeta.clearTimer = null;
+    state.typingMeta.lastSentAt = 0;
+    thread.typing = { ...(thread.typing || {}), [myUid]: 0 };
+    thread.hiddenFor = { ...(thread.hiddenFor || {}), [myUid]: 0 };
+    thread.lastReadAt = { ...(thread.lastReadAt || {}), [myUid]: now };
+    thread.unreadCounts = { ...(thread.unreadCounts || {}), [myUid]: 0 };
+    thread.lastMessage = snippet;
+    thread.lastSenderUid = myUid;
+    thread.lastAt = now;
+    thread.messages = mergeRealtimeMessages(thread.messages || [], [optimisticMsg], myUid, now);
+    state.messagesByThreadId[thread.id] = thread.messages;
+    if (resolvedKind !== "call") state.replyingTo = null;
+    state.forceScrollChatToBottom = true;
+    saveUserExtras();
+    renderUnreadCounts();
+    if (state.view === "messages") renderMessagesView();
+
+    const convUpdates = {
+      lastMessage: snippet,
+      lastSenderUid: myUid,
+      lastAt: mods.serverTimestamp(),
+      [`lastReadAt.${myUid}`]: mods.serverTimestamp(),
+      [`unreadCounts.${myUid}`]: 0,
+      [`hiddenFor.${myUid}`]: 0,
+      [`typing.${myUid}`]: 0
+    };
+    if (partnerUid && partnerUid !== myUid) {
+      convUpdates[`hiddenFor.${partnerUid}`] = 0;
+      convUpdates[`unreadCounts.${partnerUid}`] = mods.increment(1);
+    }
+
+    try {
+      const convRef = mods.doc(db, "conversations", thread.id);
+      try {
+        await mods.setDoc(msgRef, {
+          ...docPayload,
+          createdAt: mods.serverTimestamp()
+        });
+      } catch (writeErr) {
+        if (partnerUid && partnerUid !== myUid && (writeErr?.code === "permission-denied" || writeErr?.code === "not-found")) {
+          const convSnap = await mods.getDoc(convRef).catch(() => null);
+          if (convSnap && !convSnap.exists()) {
+            await mods.setDoc(convRef, {
+              participants: [myUid, partnerUid].sort(),
+              lastMessage: snippet,
+              lastSenderUid: myUid,
+              lastAt: mods.serverTimestamp(),
+              pinnedMessageId: null,
+              lastReadAt: { [myUid]: mods.serverTimestamp() },
+              unreadCounts: { [myUid]: 0, [partnerUid]: 1 },
+              mutedBy: {},
+              hiddenFor: {},
+              typing: {}
+            });
+            await mods.setDoc(msgRef, {
+              ...docPayload,
+              createdAt: mods.serverTimestamp()
+            });
+            subscribeActiveThreadMessages(db, mods, thread.id);
+            return { ok: true };
+          }
+        }
+        throw writeErr;
       }
 
-      await mods.updateDoc(mods.doc(db, "conversations", thread.id), convUpdates);
-      if (resolvedKind !== "call") state.replyingTo = null;
+      await mods.updateDoc(convRef, convUpdates);
+      subscribeActiveThreadMessages(db, mods, thread.id);
+      return { ok: true };
+    } catch (err) {
+      thread.messages = (thread.messages || []).filter((m) => m.id !== msgId);
+      state.messagesByThreadId[thread.id] = thread.messages;
+      if (resolvedKind !== "call" && !state.replyingTo) state.replyingTo = prevReplyingTo;
       saveUserExtras();
       renderUnreadCounts();
       if (state.view === "messages") renderMessagesView();
-      return { ok: true };
-    } catch (err) {
       const msg =
         err?.code === "permission-denied"
           ? "Message blocked by Firestore rules. Publish the updated firestore.rules in Firebase Console."
@@ -5979,6 +6188,7 @@ async function sendChatMessage(
   thread.hiddenFor = { ...(thread.hiddenFor || {}), [myUid]: 0 };
   thread.lastReadAt = { ...(thread.lastReadAt || {}), [myUid]: now };
   thread.unreadCounts = { ...(thread.unreadCounts || {}), [myUid]: 0 };
+  state.forceScrollChatToBottom = true;
   thread.messages.push({
     id: `m-${now}-${Math.random().toString(36).slice(2, 6)}`,
     ...docPayload,
