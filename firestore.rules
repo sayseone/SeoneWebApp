@@ -15,8 +15,13 @@ service cloud.firestore {
       allow update: if owns(userId)
         && (!('uid' in resource.data) || resource.data.uid == request.auth.uid)
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-          'displayName', 'username', 'bio', 'photoURL'
-        ]);
+          'displayName', 'username', 'bio', 'photoURL', 'verified'
+        ])
+        && (
+          !('verified' in request.resource.data)
+          || request.resource.data.verified == resource.data.verified
+          || (request.auth.token.email == 'himanshuspy07@gmail.com' || request.auth.uid == 'j2E2Y6S0Q0hX3' || resource.data.verified == false)
+        );
       allow delete: if false;
 
       match /savedPosts/{postId} {
