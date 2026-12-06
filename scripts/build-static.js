@@ -30,5 +30,9 @@ fs.copyFileSync(
   path.join(rootDir, "lib", "sayseone-rtc.js"),
   path.join(outDir, "lib", "sayseone-rtc.js")
 );
+fs.copyFileSync(
+  path.join(rootDir, "lib", "sayseone-logos.js"),
+  path.join(outDir, "lib", "sayseone-logos.js")
+);
 
 console.log("Built static assets into dist/");

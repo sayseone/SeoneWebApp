@@ -28,9 +28,10 @@
       <a class="brand" href="#home" data-brand-home aria-label="SaySeone home">
         <span class="brand-emblem" aria-hidden="true">
           <svg viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg">
-            <rect x="2" y="2" width="36" height="36" rx="11" stroke="#FB7185" stroke-width="2" fill="#0B0C10"/>
-            <path d="M25.5 13.8C24.2 12.1 22.1 11.2 19.6 11.2C15.9 11.2 13.3 13.3 13.3 16.1C13.3 19.1 16.1 20.1 20.1 21C24.1 21.9 26.8 23 26.8 26.1C26.8 29.1 23.9 31.2 19.9 31.2C16.9 31.2 14.3 29.9 12.9 27.9" stroke="#F4F4F6" stroke-width="2.6" stroke-linecap="round"/>
-            <circle cx="28.5" cy="11.5" r="2" fill="#FB7185"/>
+            <rect x="2" y="2" width="36" height="36" rx="11" fill="#0B0C10" stroke="#FB7185" stroke-opacity="0.6" stroke-width="1.5"/>
+            <circle cx="19.2" cy="20.8" r="10.4" fill="#11131A" stroke="#FB7185" stroke-width="2"/>
+            <path d="M24.2 15.6C22.4 14 19.6 13.8 17.5 15.1C15.6 16.3 15.3 18.6 17.9 19.8C20.5 21 22.8 22 22.4 24.4C22 26.6 19.4 27.8 16.7 27.1C15.3 26.7 14.3 25.9 13.7 25" stroke="#F5F5F7" stroke-width="2.2" stroke-linecap="round"/>
+            <path d="M29.4 6.8L30.55 10L33.75 11.15L30.55 12.3L29.4 15.5L28.25 12.3L25.05 11.15L28.25 10Z" fill="#FB7185"/>
           </svg>
         </span>
         <span class="brand-wordmark">SaySeone</span>
@@ -84,9 +85,10 @@
         <a class="mobile-brand" href="#home" data-brand-home aria-label="SaySeone home">
           <span class="brand-emblem small" aria-hidden="true">
             <svg viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg">
-              <rect x="2" y="2" width="36" height="36" rx="11" stroke="#FB7185" stroke-width="2.2" fill="#0B0C10"/>
-              <path d="M25.5 13.8C24.2 12.1 22.1 11.2 19.6 11.2C15.9 11.2 13.3 13.3 13.3 16.1C13.3 19.1 16.1 20.1 20.1 21C24.1 21.9 26.8 23 26.8 26.1C26.8 29.1 23.9 31.2 19.9 31.2C16.9 31.2 14.3 29.9 12.9 27.9" stroke="#F4F4F6" stroke-width="2.8" stroke-linecap="round"/>
-              <circle cx="28.5" cy="11.5" r="2.2" fill="#FB7185"/>
+              <rect x="2" y="2" width="36" height="36" rx="11" fill="#0B0C10" stroke="#FB7185" stroke-opacity="0.6" stroke-width="1.6"/>
+              <circle cx="19.2" cy="20.8" r="10.4" fill="#11131A" stroke="#FB7185" stroke-width="2.1"/>
+              <path d="M24.2 15.6C22.4 14 19.6 13.8 17.5 15.1C15.6 16.3 15.3 18.6 17.9 19.8C20.5 21 22.8 22 22.4 24.4C22 26.6 19.4 27.8 16.7 27.1C15.3 26.7 14.3 25.9 13.7 25" stroke="#F5F5F7" stroke-width="2.2" stroke-linecap="round"/>
+              <path d="M29.4 6.8L30.55 10L33.75 11.15L30.55 12.3L29.4 15.5L28.25 12.3L25.05 11.15L28.25 10Z" fill="#FB7185"/>
             </svg>
           </span>
           <span class="brand-wordmark">SaySeone</span>
@@ -159,6 +161,9 @@
             <button class="icon-button subtle" id="profileHeaderCreateBtn" type="button" aria-label="Create post" title="New post">
               <i class="fa-regular fa-square-plus" aria-hidden="true"></i>
             </button>
+            <button class="icon-button subtle" id="profileHeaderLogoBtn" type="button" aria-label="App logo options" title="App logo options">
+              <i class="fa-solid fa-shapes" aria-hidden="true"></i>
+            </button>
             <button class="icon-button subtle" id="profileHeaderEditBtn" type="button" aria-label="Edit profile" title="Edit profile" hidden>
               <i class="fa-regular fa-pen-to-square" aria-hidden="true"></i>
             </button>
@@ -187,6 +192,7 @@
                   <button class="secondary-button compact" id="profileMessageBtn" type="button" hidden>Message</button>
                   <button class="secondary-button" id="profileEditBtn" type="button" hidden>Edit profile</button>
                   <button class="primary-button compact" id="profileSignInBtn" type="button" hidden>Sign in</button>
+                  <button class="secondary-button" id="profileLogoBtn" type="button">App logo</button>
                   <button class="secondary-button" id="profileShareBtn" type="button">Share</button>
                   <button class="icon-button subtle" id="profileAuthBtn" type="button" aria-label="Account" title="Account">
                     <i class="fa-solid fa-arrow-right-from-bracket" aria-hidden="true"></i>
@@ -417,9 +423,10 @@
       <div class="modal-brand">
         <span class="brand-emblem" aria-hidden="true">
           <svg viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg">
-            <rect x="2" y="2" width="36" height="36" rx="11" stroke="#FB7185" stroke-width="2" fill="#0B0C10"/>
-            <path d="M25.5 13.8C24.2 12.1 22.1 11.2 19.6 11.2C15.9 11.2 13.3 13.3 13.3 16.1C13.3 19.1 16.1 20.1 20.1 21C24.1 21.9 26.8 23 26.8 26.1C26.8 29.1 23.9 31.2 19.9 31.2C16.9 31.2 14.3 29.9 12.9 27.9" stroke="#F4F4F6" stroke-width="2.6" stroke-linecap="round"/>
-            <circle cx="28.5" cy="11.5" r="2" fill="#FB7185"/>
+            <rect x="2" y="2" width="36" height="36" rx="11" fill="#0B0C10" stroke="#FB7185" stroke-opacity="0.6" stroke-width="1.5"/>
+            <circle cx="19.2" cy="20.8" r="10.4" fill="#11131A" stroke="#FB7185" stroke-width="2"/>
+            <path d="M24.2 15.6C22.4 14 19.6 13.8 17.5 15.1C15.6 16.3 15.3 18.6 17.9 19.8C20.5 21 22.8 22 22.4 24.4C22 26.6 19.4 27.8 16.7 27.1C15.3 26.7 14.3 25.9 13.7 25" stroke="#F5F5F7" stroke-width="2.2" stroke-linecap="round"/>
+            <path d="M29.4 6.8L30.55 10L33.75 11.15L30.55 12.3L29.4 15.5L28.25 12.3L25.05 11.15L28.25 10Z" fill="#FB7185"/>
           </svg>
         </span>
       </div>
@@ -778,6 +785,21 @@
       <div class="install-steps" id="installModalSteps"></div>
       <div class="modal-btn-row">
         <button class="primary-button full-width" type="button" data-close="installModal">Got it</button>
+      </div>
+    </section>
+  </div>
+
+  <!-- Brand Logo Options Modal -->
+  <div class="modal-backdrop" id="logoModal" hidden>
+    <section class="modal logo-modal" role="dialog" aria-modal="true" aria-labelledby="logoModalTitle">
+      <button class="modal-close" type="button" data-close="logoModal" aria-label="Close">×</button>
+      <h2 id="logoModalTitle">App logo options</h2>
+      <p class="modal-description">Sleek geometric lens &amp; chat spark marks in coral-rose on obsidian black. Tap any option to apply it live.</p>
+      <div class="logo-preview-stage" id="logoPreviewStage"></div>
+      <div class="logo-options-grid" id="logoOptionsGrid" role="radiogroup" aria-label="Choose SaySeone logo"></div>
+      <div class="modal-btn-row">
+        <button class="secondary-button" id="logoResetBtn" type="button">Reset default</button>
+        <button class="primary-button" type="button" data-close="logoModal">Done</button>
       </div>
     </section>
   </div>

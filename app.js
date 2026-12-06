@@ -47,12 +47,22 @@ import {
   computeVoiceWaveformBars,
   mergeRealtimeMessages,
   reconcileThreadsWithCache,
-  shouldAutoScrollChat
+  shouldAutoScrollChat,
+  upsertFriendshipRecord
 } from "/lib/sayseone-core.js";
 import { createCallController } from "/lib/sayseone-rtc.js";
+import {
+  DEFAULT_LOGO_ID,
+  getLogoOptions,
+  getLogoOption,
+  normalizeLogoId,
+  buildBrandLogoSvg,
+  buildLogoDataUri
+} from "/lib/sayseone-logos.js";
 
 const LOCAL_STATE_KEY = "sayseone.user.v3";
 const ALERTS_PREF_KEY = "sayseone.alerts.enabled";
+const LOGO_PREF_KEY = "sayseone.logo.v1";
 
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => [...document.querySelectorAll(selector)];
@@ -177,7 +187,8 @@ const state = {
     deferredPrompt: null,
     isStandalone: false,
     isIOS: false
-  }
+  },
+  selectedLogoId: DEFAULT_LOGO_ID
 };
 
 // ---------- Helpers ----------
@@ -572,6 +583,88 @@ function syncAlertsUi() {
   }
 }
 
+// ---------- Brand Logo Options ----------
+function loadLogoPreference() {
+  try {
+    state.selectedLogoId = normalizeLogoId(localStorage.getItem(LOGO_PREF_KEY));
+  } catch {
+    state.selectedLogoId = DEFAULT_LOGO_ID;
+  }
+}
+
+function saveLogoPreference() {
+  try {
+    localStorage.setItem(LOGO_PREF_KEY, state.selectedLogoId);
+  } catch {
+    // Ignore storage error
+  }
+}
+
+function applyBrandLogo(logoId = state.selectedLogoId) {
+  const id = normalizeLogoId(logoId);
+  state.selectedLogoId = id;
+  $$(".brand-emblem").forEach((el, idx) => {
+    el.innerHTML = buildBrandLogoSvg(id, `emblem-${idx}`);
+  });
+  const favicon = document.querySelector('link[rel="icon"]');
+  if (favicon) {
+    favicon.setAttribute("href", buildLogoDataUri(id));
+  }
+}
+
+function renderLogoModal() {
+  const stage = $("#logoPreviewStage");
+  const grid = $("#logoOptionsGrid");
+  if (!stage || !grid) return;
+
+  const activeOpt = getLogoOption(state.selectedLogoId);
+  stage.innerHTML = `
+    <div class="logo-preview-lockup">
+      <span class="logo-preview-mark" aria-hidden="true">${buildBrandLogoSvg(activeOpt.id, "stage-mark")}</span>
+      <div class="logo-preview-meta">
+        <span class="logo-preview-wordmark">SaySeone</span>
+        <span class="logo-preview-sub">${escapeHtml(activeOpt.name)}${activeOpt.recommended ? " · Recommended" : ""}</span>
+      </div>
+    </div>
+    <span class="logo-preview-tile" title="App icon tile preview" aria-hidden="true">
+      ${buildBrandLogoSvg(activeOpt.id, "stage-tile", { maskable: true })}
+    </span>
+  `;
+
+  grid.innerHTML = getLogoOptions()
+    .map((opt) => {
+      const active = opt.id === activeOpt.id;
+      const statusLabel = active ? "Active" : opt.recommended ? "Recommended" : "Select";
+      return `
+        <button
+          type="button"
+          class="logo-option-card ${active ? "active" : ""}"
+          role="radio"
+          aria-checked="${active ? "true" : "false"}"
+          data-logo-option="${escapeHtml(opt.id)}"
+        >
+          <div class="logo-option-top">
+            <span class="logo-option-art" aria-hidden="true">${buildBrandLogoSvg(opt.id, `modal-${opt.id}`)}</span>
+            <span class="logo-option-status">${statusLabel}</span>
+          </div>
+          <div class="logo-option-copy">
+            <strong>${escapeHtml(opt.name)}</strong>
+            <span>${escapeHtml(opt.tagline)}</span>
+          </div>
+        </button>
+      `;
+    })
+    .join("");
+}
+
+function selectLogoOption(logoId) {
+  const opt = getLogoOption(logoId);
+  applyBrandLogo(opt.id);
+  saveLogoPreference();
+  renderLogoModal();
+  showToast(`Applied ${opt.name} logo.`);
+}
+
 function seedCurrentAlertSnapshots() {
   const currentUid = state.user?.uid;
   if (!currentUid) return;
@@ -922,7 +1015,26 @@ async function sendFriendRequest(targetUid) {
   if (state.mode === "firebase" && state.firebase) {
     try {
       const { db, mods } = state.firebase;
-      await mods.setDoc(mods.doc(db, "friendships", pairId), {
+      const friendRef = mods.doc(db, "friendships", pairId);
+      const existingSnap = await mods.getDoc(friendRef);
+
+      if (existingSnap.exists()) {
+        const existingRecord = { id: pairId, ...readDocData(existingSnap) };
+        state.friendships = upsertFriendshipRecord(state.friendships, existingRecord);
+        renderAll();
+        if (existingRecord.status === "accepted") {
+          showToast("You are already friends.");
+          return;
+        }
+        if (existingRecord.status === "pending" && existingRecord.recipientUid === state.user.uid) {
+          await acceptFriendRequest(targetUid);
+          return;
+        }
+        showToast("Friend request already sent.");
+        return;
+      }
+
+      await mods.setDoc(friendRef, {
         users,
         requesterUid: state.user.uid,
         recipientUid: targetUid,
@@ -930,11 +1042,24 @@ async function sendFriendRequest(targetUid) {
         createdAt: mods.serverTimestamp(),
         updatedAt: mods.serverTimestamp()
       });
+
+      const now = Date.now();
+      state.friendships = upsertFriendshipRecord(state.friendships, {
+        id: pairId,
+        users,
+        requesterUid: state.user.uid,
+        recipientUid: targetUid,
+        status: "pending",
+        createdAt: now,
+        updatedAt: now
+      });
+      renderAll();
       showToast("Friend request sent.");
     } catch (err) {
+      console.warn("Send friend request failed:", err?.code, err?.message || err);
       showToast(
         err?.code === "permission-denied"
-          ? "Friend requests require publishing the updated firestore.rules in Firebase Console."
+          ? "Permission denied by Firestore rules. Please publish the latest firestore.rules in Firebase Console."
           : err?.message || "Could not send friend request."
       );
     }
@@ -942,8 +1067,7 @@ async function sendFriendRequest(targetUid) {
   }
 
   const now = Date.now();
-  state.friendships = state.friendships.filter((f) => f.id !== pairId);
-  state.friendships.push({
+  state.friendships = upsertFriendshipRecord(state.friendships, {
     id: pairId,
     users,
     requesterUid: state.user.uid,
@@ -963,17 +1087,42 @@ async function acceptFriendRequest(targetUid) {
   if (!pairId) return;
 
   if (state.mode === "firebase" && state.firebase) {
+    const { db, mods } = state.firebase;
+    const friendRef = mods.doc(db, "friendships", pairId);
     try {
-      const { db, mods } = state.firebase;
-      await mods.updateDoc(mods.doc(db, "friendships", pairId), {
+      await mods.updateDoc(friendRef, {
         status: "accepted",
         updatedAt: mods.serverTimestamp()
       });
+      const existing = state.friendships.find((f) => f.id === pairId);
+      if (existing) {
+        state.friendships = upsertFriendshipRecord(state.friendships, {
+          ...existing,
+          status: "accepted",
+          updatedAt: Date.now()
+        });
+        renderAll();
+      }
       showToast("Friend request accepted.");
     } catch (err) {
+      try {
+        const snap = await mods.getDoc(friendRef);
+        if (snap.exists()) {
+          const data = { id: pairId, ...readDocData(snap) };
+          state.friendships = upsertFriendshipRecord(state.friendships, data);
+          renderAll();
+          if (data.status === "accepted") {
+            showToast("Friend request accepted.");
+            return;
+          }
+        }
+      } catch {
+        // Fall through to error toast
+      }
+      console.warn("Accept friend request failed:", err?.code, err?.message || err);
       showToast(
         err?.code === "permission-denied"
-          ? "Friend updates require publishing the updated firestore.rules in Firebase Console."
+          ? "Permission denied by Firestore rules. Please publish the latest firestore.rules in Firebase Console."
           : err?.message || "Could not accept request."
       );
     }
@@ -1087,6 +1236,7 @@ function renderProfileSummary() {
     $("#profileHeaderDesktopTitle").textContent = `@${friendAuthor.username}`;
     $("#profileHeaderUsername").textContent = `@${friendAuthor.username}`;
     $("#profileHeaderCreateBtn").hidden = true;
+    if ($("#profileHeaderLogoBtn")) $("#profileHeaderLogoBtn").hidden = true;
     $("#profileHeaderEditBtn").hidden = true;
     $("#profileHeaderAuthBtn").hidden = true;
 
@@ -1132,6 +1282,7 @@ function renderProfileSummary() {
     $("#profileMessageBtn").hidden = false;
     $("#profileEditBtn").hidden = true;
     $("#profileSignInBtn").hidden = true;
+    if ($("#profileLogoBtn")) $("#profileLogoBtn").hidden = true;
     $("#profileAuthBtn").hidden = true;
   } else {
     const ownPosts = state.posts.filter((p) => p.uid === user?.uid);
@@ -1142,6 +1293,7 @@ function renderProfileSummary() {
     $("#profileHeaderDesktopTitle").textContent = "Profile";
     $("#profileHeaderUsername").textContent = user ? `@${selfUsername}` : "@guest";
     $("#profileHeaderCreateBtn").hidden = false;
+    if ($("#profileHeaderLogoBtn")) $("#profileHeaderLogoBtn").hidden = false;
     $("#profileHeaderEditBtn").hidden = !user;
     $("#profileHeaderAuthBtn").hidden = !user;
 
@@ -1164,6 +1316,7 @@ function renderProfileSummary() {
     $("#profileMessageBtn").hidden = true;
     $("#profileEditBtn").hidden = !user;
     $("#profileSignInBtn").hidden = !!user;
+    if ($("#profileLogoBtn")) $("#profileLogoBtn").hidden = false;
     $("#profileAuthBtn").hidden = !user;
   }
 
@@ -3724,6 +3877,7 @@ const callCtrl = createCallController({
   resolveAuthor,
   setAvatar,
   writeCallLog,
+  dispatchNotification: dispatchWebNotification,
   $
 });
 
@@ -3754,9 +3908,11 @@ function startCallForActiveThread(type = "audio") {
 
 // ---------- Firebase Bootstrap ----------
 let convHydrationSeq = 0;
+let friendshipsListBlocked = false;
 
 function clearUserFirebaseSubscriptions() {
   convHydrationSeq += 1;
+  friendshipsListBlocked = false;
   [
     "unsubscribeUsers",
     "unsubscribeFriendships",
@@ -3848,11 +4004,55 @@ async function hydrateFallbackThreads(db, fsMod, myUid, primaryThreads, seq) {
   if (state.view === "messages") renderMessagesView();
 }
 
+async function hydrateFallbackFriendships(db, fsMod, myUid) {
+  if (!myUid || !db || !fsMod) return;
+  const candidateUids = new Set();
+  Object.keys(state.usersByUid || {}).forEach((uid) => {
+    if (uid && uid !== myUid) candidateUids.add(uid);
+  });
+  (state.friends || []).forEach((f) => {
+    if (f?.uid && f.uid !== myUid) candidateUids.add(f.uid);
+  });
+  (state.posts || []).forEach((p) => {
+    if (p?.uid && p.uid !== myUid) candidateUids.add(p.uid);
+  });
+  (state.threads || []).forEach((t) => {
+    const pUid = getPartnerUidFromThread(t, myUid);
+    if (pUid && pUid !== myUid) candidateUids.add(pUid);
+  });
+
+  const pairIds = [...candidateUids]
+    .slice(0, 45)
+    .map((otherUid) => buildFriendshipId(myUid, otherUid))
+    .filter(Boolean);
+  if (!pairIds.length) return;
+
+  const snaps = await Promise.allSettled(
+    pairIds.map((pairId) => fsMod.getDoc(fsMod.doc(db, "friendships", pairId)))
+  );
+  if (state.user?.uid !== myUid) return;
+
+  let next = [...state.friendships];
+  let changed = false;
+  snaps.forEach((res) => {
+    if (res.status !== "fulfilled" || !res.value?.exists()) return;
+    const snapDoc = res.value;
+    next = upsertFriendshipRecord(next, { id: snapDoc.id, ...readDocData(snapDoc) });
+    changed = true;
+  });
+
+  if (changed) {
+    state.friendships = next;
+    renderAll();
+  }
+}
+
 function subscribeFirebaseFriendships(db, fsMod) {
   if (state.unsubscribeFriendships) {
     state.unsubscribeFriendships();
     state.unsubscribeFriendships = null;
   }
+  friendshipsListBlocked = false;
   if (!state.user) {
     state.friendships = [];
     return;
@@ -3864,7 +4064,8 @@ function subscribeFirebaseFriendships(db, fsMod) {
   state.unsubscribeFriendships = fsMod.onSnapshot(
     q,
     (snap) => {
-      const next = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      friendshipsListBlocked = false;
+      const next = snap.docs.map((d) => ({ id: d.id, ...readDocData(d) }));
       state.friendships = next;
 
       const { incomingRequests } = partitionFriendships(next, state.user?.uid);
@@ -3895,7 +4096,11 @@ function subscribeFirebaseFriendships(db, fsMod) {
       renderAll();
     },
     (err) => {
-      console.warn("Friendships listener warning:", err?.message || err);
+      console.warn("Friendships listener warning:", err?.code, err?.message || err);
+      if (err?.code === "permission-denied" && state.user?.uid) {
+        friendshipsListBlocked = true;
+        hydrateFallbackFriendships(db, fsMod, state.user.uid);
+      }
     }
   );
 }
@@ -3930,6 +4135,9 @@ function subscribeFirebaseUsers(db, fsMod) {
       }
       if (state.user?.uid) {
         hydrateFallbackThreads(db, fsMod, state.user.uid, state.threads, convHydrationSeq);
+        if (friendshipsListBlocked) {
+          hydrateFallbackFriendships(db, fsMod, state.user.uid);
+        }
       }
       renderAll();
     },
@@ -4462,6 +4670,23 @@ function bindEvents() {
 
   $("#alertsToggleBtn")?.addEventListener("click", toggleNotificationAlerts);
   $("#alertsProfileBtn")?.addEventListener("click", toggleNotificationAlerts);
+
+  ["#profileLogoBtn", "#profileHeaderLogoBtn"].forEach((sel) => {
+    $(sel)?.addEventListener("click", () => {
+      renderLogoModal();
+      openModal("logoModal");
+    });
+  });
+
+  $("#logoOptionsGrid")?.addEventListener("click", (e) => {
+    const card = e.target.closest("[data-logo-option]");
+    if (!card) return;
+    selectLogoOption(card.dataset.logoOption);
+  });
+
+  $("#logoResetBtn")?.addEventListener("click", () => {
+    selectLogoOption(DEFAULT_LOGO_ID);
+  });
 
   function updateCreateTypeUi() {
     $$("[data-create-type]").forEach((b) =>
@@ -6284,6 +6509,8 @@ function setupPwaSupport() {
 // ---------- Bootstrap ----------
 async function bootstrap() {
   loadAlertsPreference();
+  loadLogoPreference();
+  applyBrandLogo();
   bindEvents();
   setupPwaSupport();
   syncAlertsUi();
@@ -6294,6 +6521,11 @@ async function bootstrap() {
     if (document.visibilityState === "visible" && state.view === "messages" && state.activeThreadId) {
       const active = state.threads.find((t) => t.id === state.activeThreadId);
       if (active) markThreadAsRead(active);
+    }
+  });
+  window.addEventListener("pagehide", (e) => {
+    if (!e.persisted && callCtrl.isActive()) {
+      callCtrl.hangUp();
     }
   });
   syncShellState();

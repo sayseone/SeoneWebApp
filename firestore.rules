@@ -154,6 +154,9 @@ service cloud.firestore {
       allow list: if isCallParticipant(resource.data);
       allow create: if isCallParticipant(request.resource.data)
         && request.resource.data.callerUid == request.auth.uid
+        && request.resource.data.calleeUid is string
+        && request.resource.data.calleeUid != request.auth.uid
+        && request.resource.data.calleeUid in request.resource.data.participants
         && request.resource.data.participants.size() == 2
         && request.resource.data.type in ['audio', 'video']
         && request.resource.data.status == 'ringing'
@@ -183,10 +186,13 @@ service cloud.firestore {
 
     match /friendships/{pairId} {
       function isValidPairId(id) {
-        return id is string && id.size() >= 3 && id.size() <= 260 && id.matches('^[a-zA-Z0-9_\\-]+$');
+        return id is string && id.size() >= 3 && id.size() <= 260 && id.matches('^[a-zA-Z0-9_-]+$');
+      }
+      function isFriendshipListMember(data) {
+        return signedIn() && data.users is list && request.auth.uid in data.users;
       }
       function isFriendshipParticipant(data) {
-        return signedIn() && data.users is list && data.users.size() == 2 && request.auth.uid in data.users;
+        return isFriendshipListMember(data) && data.users.size() == 2;
       }
       function isValidFriendshipDoc(data) {
         return data.keys().hasAll(['users', 'requesterUid', 'recipientUid', 'status', 'createdAt', 'updatedAt'])
@@ -203,8 +209,8 @@ service cloud.firestore {
           && data.recipientUid in data.users
           && data.status in ['pending', 'accepted'];
       }
-      allow get: if signedIn() && isValidPairId(pairId) && (resource == null || isFriendshipParticipant(resource.data));
-      allow list: if isFriendshipParticipant(resource.data);
+      allow get: if signedIn() && isValidPairId(pairId) && (resource == null || isFriendshipListMember(resource.data));
+      allow list: if isFriendshipListMember(resource.data);
       allow create: if isValidPairId(pairId)
         && isValidFriendshipDoc(request.resource.data)
         && isFriendshipParticipant(request.resource.data)
