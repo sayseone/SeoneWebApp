@@ -1,4 +1,4 @@
-const CACHE_NAME = "sayseone-shell-v6";
+const CACHE_NAME = "sayseone-shell-v7";
 const SHELL_ASSETS = [
   "/",
   "/index.html",

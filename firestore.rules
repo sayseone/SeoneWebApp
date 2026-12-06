@@ -97,7 +97,7 @@ service cloud.firestore {
       }
 
       allow get: if signedIn() && (resource == null || isParticipantDoc(resource.data));
-      allow list: if isParticipantDoc(resource.data);
+      allow list: if signedIn() && request.auth.uid in resource.data.participants;
       allow create: if isParticipantDoc(request.resource.data)
         && request.resource.data.participants.size() == 2
         && request.resource.data.participants[0] is string
@@ -151,7 +151,7 @@ service cloud.firestore {
       }
 
       allow get: if signedIn() && (resource == null || isCallParticipant(resource.data));
-      allow list: if isCallParticipant(resource.data);
+      allow list: if signedIn() && request.auth.uid in resource.data.participants;
       allow create: if isCallParticipant(request.resource.data)
         && request.resource.data.callerUid == request.auth.uid
         && request.resource.data.calleeUid is string
@@ -210,7 +210,7 @@ service cloud.firestore {
           && data.status in ['pending', 'accepted'];
       }
       allow get: if signedIn() && isValidPairId(pairId) && (resource == null || isFriendshipListMember(resource.data));
-      allow list: if isFriendshipListMember(resource.data);
+      allow list: if signedIn() && request.auth.uid in resource.data.users;
       allow create: if isValidPairId(pairId)
         && isValidFriendshipDoc(request.resource.data)
         && isFriendshipParticipant(request.resource.data)

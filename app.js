@@ -3888,7 +3888,11 @@ function startCallForActiveThread(type = "audio") {
     return;
   }
   const currentUid = state.user?.uid || "local-you";
-  const partnerUid = getPartnerUidFromThread(thread, currentUid);
+  const partnerUid = getPartnerUidFromThread(thread, currentUid) || thread.uid || "";
+  if (state.mode === "firebase" && (!partnerUid || partnerUid === currentUid || partnerUid === "local-you")) {
+    showToast("Select a registered friend to place a call.");
+    return;
+  }
   const partner = resolveAuthor(partnerUid, {
     displayName: thread.name,
     username: thread.username,
@@ -3897,7 +3901,7 @@ function startCallForActiveThread(type = "audio") {
   callCtrl.startCall({
     thread,
     partner: {
-      uid: partnerUid || thread.uid || "",
+      uid: partnerUid,
       displayName: partner.displayName,
       username: partner.username,
       photoURL: partner.photoURL
@@ -3993,6 +3997,7 @@ async function hydrateFallbackThreads(db, fsMod, myUid, primaryThreads, seq) {
   if (!fallbackThreads.length) return;
   const merged = mergeHydratedThreads(state.threads, fallbackThreads, myUid);
   state.threads = merged;
+  merged.forEach((t) => callCtrl.syncIncomingCallFromThread(t));
   if (state.activeThreadId && merged.some((t) => t.id === state.activeThreadId)) {
     subscribeActiveThreadMessages(db, fsMod, state.activeThreadId);
   } else if (merged.length) {
@@ -4200,6 +4205,7 @@ function subscribeActiveThreadDoc(db, fsMod, threadId) {
         state.threads.unshift(updated);
       }
       state.threads.sort((a, b) => timestampToMs(b.lastAt) - timestampToMs(a.lastAt));
+      callCtrl.syncIncomingCallFromThread(updated);
 
       saveUserExtras();
       renderUnreadCounts();
@@ -4345,6 +4351,7 @@ function subscribeFirebaseConversations(db, fsMod) {
         subscribeActiveThreadMessages(db, fsMod, state.activeThreadId);
       }
 
+      reconciled.forEach((t) => callCtrl.syncIncomingCallFromThread(t));
       saveUserExtras();
       renderUnreadCounts();
       if (state.view === "messages") {
@@ -4354,6 +4361,9 @@ function subscribeFirebaseConversations(db, fsMod) {
     },
     (err) => {
       console.warn("Conversations listener warning:", err?.message || err);
+      if (err?.code === "permission-denied" && state.user?.uid) {
+        hydrateFallbackThreads(db, fsMod, state.user.uid, state.threads, convHydrationSeq);
+      }
     }
   );
 }
@@ -4424,7 +4434,12 @@ async function initFirebaseMode(cfg) {
     const db = fsMod.getFirestore(app);
     const mods = { ...authMod, ...fsMod };
     state.mode = "firebase";
-    state.firebase = { auth, db, mods };
+    state.firebase = {
+      auth,
+      db,
+      mods,
+      iceServers: Array.isArray(cfg?.iceServers) ? cfg.iceServers : []
+    };
     state.feedLoading = true;
     loadUserExtras();
     renderAll();
