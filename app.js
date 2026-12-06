@@ -12,6 +12,11 @@ import {
   buildThreadId,
   getPartnerUidFromThread,
   isThreadUnread,
+  shouldHideThreadForUser,
+  getThreadUnreadCount,
+  computeTotalUnreadMessages,
+  computeActivityBadgeCount,
+  mergeHydratedThreads,
   activeStoriesFilter,
   groupStoriesByAuthor,
   computeShellState,
@@ -20,6 +25,9 @@ import {
   parsePostHash,
   formatSharedPostMessage,
   parseSharedPostMessage,
+  formatDurationClock,
+  formatFileSize,
+  formatCallLogText,
   formatThreadSnippet,
   buildNotesStripItems,
   buildFriendshipId,
@@ -29,8 +37,16 @@ import {
   isPartnerTyping,
   getLastOutgoingReadStatus,
   getAspectRatioNumeric,
-  computeCropGeometry
+  computeCropGeometry,
+  extractThreadDetails,
+  formatClockTime,
+  formatChatDayLabel,
+  isSameMessageGroup,
+  isSingleEmojiMessage,
+  linkifyTextSegments,
+  computeVoiceWaveformBars
 } from "/lib/sayseone-core.js";
+import { createCallController } from "/lib/sayseone-rtc.js";
 
 const LOCAL_STATE_KEY = "sayseone.user.v3";
 const ALERTS_PREF_KEY = "sayseone.alerts.enabled";
@@ -81,6 +97,31 @@ const state = {
   selectedAvatarFile: null,
   selectedAvatarDataUrl: null,
   avatarRemoved: false,
+  avatarCrop: {
+    zoom: 1,
+    panX: 0,
+    panY: 0,
+    naturalWidth: 0,
+    naturalHeight: 0,
+    frameSize: 220
+  },
+  chatDetailsOpen: false,
+  chatDetailsTab: "media",
+  pendingChatAttachment: null,
+  voiceNote: {
+    recorder: null,
+    stream: null,
+    chunks: [],
+    startedAt: 0,
+    timer: null,
+    cancelled: false
+  },
+  activeAudio: {
+    audio: null,
+    msgId: null,
+    timer: null
+  },
+  lastSeenActivityAt: 0,
   lightboxPostId: null,
   storyViewer: {
     groups: [],
@@ -329,7 +370,7 @@ function exportCroppedImage(file, { filter = "none", maxSize = 960, applyFilter 
   });
 }
 
-async function uploadToCloudinary(file) {
+async function uploadToCloudinary(file, resourceType = "image") {
   if (!state.user || typeof state.user.getIdToken !== "function") {
     throw new Error("Sign in first to upload.");
   }
@@ -350,13 +391,23 @@ async function uploadToCloudinary(file) {
   form.append("timestamp", signed.timestamp);
   form.append("folder", signed.folder);
   form.append("signature", signed.signature);
-  const upRes = await fetch(`https://api.cloudinary.com/v1_1/${signed.cloudName}/image/upload`, {
+  const endpointType = resourceType === "image" ? "image" : "auto";
+  const upRes = await fetch(`https://api.cloudinary.com/v1_1/${signed.cloudName}/${endpointType}/upload`, {
     method: "POST",
     body: form
   });
   const uploaded = await upRes.json();
-  if (!upRes.ok) throw new Error(uploaded.error?.message || "Image upload failed.");
+  if (!upRes.ok) throw new Error(uploaded.error?.message || "Upload failed.");
   return uploaded;
+}
+
+function readFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error("Could not read file."));
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.readAsDataURL(file);
+  });
 }
 
 // ---------- Local Storage Persistence (User-created data only, zero mock data) ----------
@@ -366,12 +417,34 @@ function storageKeyForUser() {
   return `${LOCAL_STATE_KEY}.${uid}`;
 }
 
+function serializeThreadsForCache(threads = []) {
+  return (Array.isArray(threads) ? threads : []).slice(0, 60).map((t) => ({
+    ...t,
+    lastAt: timestampToMs(t.lastAt) || Date.now(),
+    lastReadAt: Object.fromEntries(
+      Object.entries(t.lastReadAt || {}).map(([k, v]) => [k, timestampToMs(v)])
+    ),
+    hiddenFor: Object.fromEntries(
+      Object.entries(t.hiddenFor || {}).map(([k, v]) => [k, timestampToMs(v)])
+    ),
+    messages: (Array.isArray(t.messages) ? t.messages : []).slice(-40).map((m) => ({
+      ...m,
+      createdAt: timestampToMs(m.createdAt) || Date.now()
+    }))
+  }));
+}
+
 function saveUserExtras() {
   try {
     const payload = {
       seenStoryIds: [...state.seenStoryIds].slice(-300),
-      myNote: state.myNote
+      myNote: state.myNote,
+      lastSeenActivityAt: Number(state.lastSeenActivityAt) || 0,
+      activeThreadId: state.activeThreadId || null
     };
+    if (state.mode === "firebase" && state.user?.uid) {
+      payload.cachedThreads = serializeThreadsForCache(state.threads);
+    }
     if (state.mode === "local") {
       payload.threads = state.threads;
       payload.stories = state.stories;
@@ -394,16 +467,26 @@ function loadUserExtras() {
     const raw = localStorage.getItem(storageKeyForUser());
     if (!raw) {
       state.seenStoryIds = new Set();
+      state.lastSeenActivityAt = 0;
       if (state.mode === "local") {
         state.threads = [];
         state.stories = [];
         state.myNote = "";
         state.friendships = [];
+        state.activeThreadId = null;
       }
       return;
     }
     const parsed = JSON.parse(raw);
     state.seenStoryIds = new Set(Array.isArray(parsed.seenStoryIds) ? parsed.seenStoryIds : []);
+    state.lastSeenActivityAt = Number(parsed.lastSeenActivityAt) || 0;
+    if (typeof parsed.activeThreadId === "string" && parsed.activeThreadId) {
+      state.activeThreadId = parsed.activeThreadId;
+    }
+    if (state.mode === "firebase" && Array.isArray(parsed.cachedThreads) && !state.threads.length) {
+      const uid = state.user?.uid;
+      state.threads = parsed.cachedThreads.filter((t) => !uid || !shouldHideThreadForUser(t, uid));
+    }
     if (state.mode === "local") {
       state.threads = Array.isArray(parsed.threads) ? parsed.threads : [];
       state.stories = activeStoriesFilter(Array.isArray(parsed.stories) ? parsed.stories : []);
@@ -418,11 +501,13 @@ function loadUserExtras() {
     }
   } catch {
     state.seenStoryIds = new Set();
+    state.lastSeenActivityAt = 0;
     if (state.mode === "local") {
       state.threads = [];
       state.stories = [];
       state.myNote = "";
       state.friendships = [];
+      state.activeThreadId = null;
     }
   }
 }
@@ -681,6 +766,10 @@ function setView(nextView, { mobilePane } = {}) {
     state.previousView = nextView;
   }
   state.view = nextView;
+  if (nextView === "activity" && state.user) {
+    state.lastSeenActivityAt = Date.now();
+    saveUserExtras();
+  }
   const layout = $("#messageLayout");
   if (layout) {
     if (nextView === "messages") {
@@ -698,10 +787,7 @@ function setView(nextView, { mobilePane } = {}) {
 
 function renderUnreadCounts() {
   const currentUid = state.user?.uid || "local-you";
-  const unreadTotal = state.threads.reduce(
-    (sum, t) => sum + (isThreadUnread(t, currentUid) ? Math.max(1, Number(t.unread) || 1) : 0),
-    0
-  );
+  const unreadTotal = state.user ? computeTotalUnreadMessages(state.threads, currentUid) : 0;
   const label = formatUnreadBadge(unreadTotal);
   const hasUnread = Boolean(label);
   [$("#navUnreadCount"), $("#topUnreadBadge"), $("#mobileUnreadBadge")].forEach((badge) => {
@@ -711,9 +797,24 @@ function renderUnreadCounts() {
   });
 
   const { incomingRequests } = getFriendshipState();
-  const actLabel = formatUnreadBadge(incomingRequests.length);
+  const activityItems = state.user ? buildOwnPostActivity(state.posts, state.user.uid, resolveAuthor) : [];
+  if (state.view === "activity" && state.user) {
+    const newestActivityTs = activityItems.reduce((max, item) => Math.max(max, Number(item.timestampMs) || 0), 0);
+    if (newestActivityTs > state.lastSeenActivityAt) {
+      state.lastSeenActivityAt = newestActivityTs;
+      saveUserExtras();
+    }
+  }
+  const actCount = state.user
+    ? computeActivityBadgeCount({
+        incomingRequests,
+        activityItems,
+        lastSeenActivityAt: state.lastSeenActivityAt
+      })
+    : 0;
+  const actLabel = formatUnreadBadge(actCount);
   const hasAct = Boolean(actLabel);
-  [$("#navActivityCount"), $("#mobileActivityBadge")].forEach((badge) => {
+  [$("#navActivityCount"), $("#mobileActivityBadge"), $("#topActivityBadge")].forEach((badge) => {
     if (!badge) return;
     badge.textContent = actLabel || "0";
     badge.hidden = !hasAct;
@@ -928,11 +1029,19 @@ function renderProfileSummary() {
   const { acceptedUids } = getFriendshipState();
   const connectedCount = acceptedUids.size;
 
-  // Keep global shell avatars synced to signed-in user
-  setAvatar($("#topAvatar"), selfName, selfPhoto);
-  setAvatar($("#sidebarAvatar"), selfName, selfPhoto);
-  $("#sidebarUserName").textContent = user ? selfName : "Guest";
-  $("#sidebarUserHandle").textContent = user ? `@${selfUsername}` : "Not signed in";
+  // Keep global shell avatars synced to signed-in user (desktop sidebar nav + mobile bottom nav + topbar)
+  setAvatar($("#topAvatar"), selfName, user ? selfPhoto : "");
+  setAvatar($("#sidebarNavAvatar"), selfName, user ? selfPhoto : "");
+  setAvatar($("#mobileNavAvatar"), selfName, user ? selfPhoto : "");
+  if ($("#sidebarProfileLabel")) {
+    $("#sidebarProfileLabel").textContent = "Profile";
+  }
+  if ($("#sidebarProfileNavBtn")) {
+    $("#sidebarProfileNavBtn").setAttribute(
+      "aria-label",
+      user ? `Profile (${selfName})` : "Profile (Guest)"
+    );
+  }
   $("#authButtonLabel").textContent = user ? "Sign out" : "Sign in";
 
   const viewingFriend = isViewingFriendProfile();
@@ -1817,6 +1926,8 @@ function openLightbox(postId) {
   $("#lightboxCaption").textContent = post.caption || "";
   $("#lightboxCaption").hidden = !post.caption;
   $("#lightboxEditForm").hidden = true;
+  $(".lightbox-footer").hidden = false;
+  $("#lightboxComments").hidden = false;
 
   $("#lightboxLikeBtn").classList.toggle("liked", liked);
   $("#lightboxLikeBtn").innerHTML = `<i class="${liked ? "fa-solid" : "fa-regular"} fa-heart" aria-hidden="true"></i>`;
@@ -1829,6 +1940,26 @@ function openLightbox(postId) {
     ? comments.map((c) => renderCommentItemHtml(post.id, c)).join("")
     : `<p style="color:var(--ink-muted);font-size:13px;margin:0">No comments yet.</p>`;
 
+  openModal("lightboxModal");
+}
+
+function openMediaPreviewModal({ imageURL, title = "Shared photo", meta = "", caption = "" }) {
+  if (!imageURL) return;
+  state.lightboxPostId = null;
+  $("#lightboxImage").src = imageURL;
+  $("#lightboxImage").className = "";
+  setAvatar($("#lightboxAvatar"), title, "");
+  $("#lightboxName").textContent = title;
+  $("#lightboxMeta").textContent = meta || "Chat media";
+  $("#lightboxName").dataset.lightboxUid = "";
+  $("#lightboxAvatar").dataset.lightboxUid = "";
+  $("#lightboxOwnerActions").hidden = true;
+  $("#lightboxCaption").textContent = caption || "";
+  $("#lightboxCaption").hidden = !caption;
+  $("#lightboxEditForm").hidden = true;
+  $("#lightboxComments").innerHTML = "";
+  $("#lightboxComments").hidden = true;
+  $(".lightbox-footer").hidden = true;
   openModal("lightboxModal");
 }
 
@@ -1885,6 +2016,7 @@ function renderMessagesView() {
 function getThreadListItems() {
   const currentUid = state.user?.uid || "local-you";
   return [...state.threads]
+    .filter((t) => !shouldHideThreadForUser(t, currentUid))
     .map((t) => {
       const partnerUid = getPartnerUidFromThread(t, currentUid);
       const partner = resolveAuthor(partnerUid, {
@@ -1892,11 +2024,14 @@ function getThreadListItems() {
         username: t.username,
         photoURL: t.photoURL
       });
+      const unreadCount = getThreadUnreadCount(t, currentUid);
       return {
         thread: t,
         partnerUid,
         partner,
-        unread: isThreadUnread(t, currentUid)
+        unread: unreadCount > 0,
+        unreadCount,
+        muted: Boolean(t.mutedBy?.[currentUid])
       };
     })
     .sort((a, b) => timestampToMs(b.thread.lastAt) - timestampToMs(a.thread.lastAt));
@@ -1917,23 +2052,25 @@ function renderInboxList() {
   }
 
   list.innerHTML = visible
-    .map(({ thread, partner, unread }) => {
+    .map(({ thread, partner, unread, unreadCount, muted }) => {
       const msgs = Array.isArray(thread.messages) ? thread.messages : [];
       const last = msgs[msgs.length - 1];
       const snippet = last
         ? formatThreadSnippet(last)
         : formatThreadSnippet({ text: thread.lastMessage || "" }, "No messages yet");
+      const unreadClass = unread ? "unread" : "";
       return `
-        <button class="inbox-row ${thread.id === state.activeThreadId ? "active" : ""}" type="button" data-thread-id="${escapeHtml(thread.id)}">
+        <button class="inbox-row ${thread.id === state.activeThreadId ? "active" : ""} ${unreadClass}" type="button" data-thread-id="${escapeHtml(thread.id)}">
           <span class="avatar avatar-medium">${partner.photoURL ? `<img src="${escapeHtml(partner.photoURL)}" alt="" referrerpolicy="no-referrer">` : escapeHtml(initials(partner.displayName))}</span>
           <div class="inbox-row-body">
             <div class="inbox-row-top">
               <strong>${escapeHtml(partner.displayName)}</strong>
+              ${muted ? `<i class="fa-solid fa-bell-slash inbox-muted-icon" aria-label="Muted" title="Muted"></i>` : ""}
               <time>${escapeHtml(formatTime(thread.lastAt))}</time>
             </div>
             <div class="inbox-row-snippet">${escapeHtml(snippet)}</div>
           </div>
-          ${unread ? `<span class="inbox-unread" aria-label="Unread messages"></span>` : ""}
+          ${unread ? `<span class="inbox-unread-count ${muted ? "muted" : ""}" aria-label="${unreadCount} unread messages">${escapeHtml(formatUnreadBadge(unreadCount))}</span>` : ""}
         </button>
       `;
     })
@@ -1943,25 +2080,30 @@ function renderInboxList() {
 async function markThreadAsRead(thread) {
   if (!thread || document.visibilityState === "hidden") return;
   const currentUid = state.user?.uid || "local-you";
-  if (!isThreadUnread(thread, currentUid)) return;
+  if (!isThreadUnread(thread, currentUid) && !getThreadUnreadCount(thread, currentUid)) return;
+
+  const nextLastRead = Math.max(Date.now(), timestampToMs(thread.lastAt) + 1);
+  thread.unread = 0;
+  thread.unreadCounts = { ...(thread.unreadCounts || {}), [currentUid]: 0 };
+  thread.lastReadAt = { ...(thread.lastReadAt || {}), [currentUid]: nextLastRead };
+  renderUnreadCounts();
+  renderInboxList();
+  saveUserExtras();
+
   if (state.mode === "firebase" && state.firebase && state.user) {
     if (thread._markingRead) return;
     thread._markingRead = true;
     try {
       const { db, mods } = state.firebase;
       await mods.updateDoc(mods.doc(db, "conversations", thread.id), {
-        [`lastReadAt.${currentUid}`]: mods.serverTimestamp()
+        [`lastReadAt.${currentUid}`]: mods.serverTimestamp(),
+        [`unreadCounts.${currentUid}`]: 0
       });
     } catch {
       // Ignore read-receipt failure if offline or rules block
     } finally {
       thread._markingRead = false;
     }
-  } else {
-    thread.unread = 0;
-    thread.lastReadAt = { ...(thread.lastReadAt || {}), [currentUid]: Date.now() };
-    renderUnreadCounts();
-    saveUserExtras();
   }
 }
 
@@ -2019,11 +2161,346 @@ function scheduleTypingExpiryRefresh(thread, partnerUid) {
   }
 }
 
+function renderChatDetailsDrawer(thread, partner, partnerUid) {
+  const drawer = $("#chatDetailsDrawer");
+  const body = $("#chatDetailsBody");
+  const toggleBtn = $("#chatDetailsToggleBtn");
+  const profileBtn = $("#chatThreadProfileBtn");
+  if (!drawer || !body) return;
+
+  const isOpen = Boolean(state.chatDetailsOpen && thread);
+  drawer.hidden = !isOpen;
+  if (toggleBtn) toggleBtn.classList.toggle("active", isOpen);
+  if (profileBtn) profileBtn.setAttribute("aria-expanded", String(isOpen));
+  if (!isOpen) return;
+
+  const currentUid = state.user?.uid || "local-you";
+  const muted = Boolean(thread.mutedBy?.[currentUid]);
+  const partnerBio = state.usersByUid?.[partnerUid]?.bio || "";
+  const msgs = Array.isArray(thread.messages) ? thread.messages : [];
+  const details = extractThreadDetails(msgs, thread.pinnedMessageId);
+  const rel = partnerUid && state.user?.uid
+    ? getFriendshipStatus(state.friendships, state.user.uid, partnerUid)
+    : { status: "none" };
+
+  let friendLabel = "Add friend";
+  let friendDanger = false;
+  if (rel.status === "accepted") {
+    friendLabel = "Unfriend";
+    friendDanger = true;
+  } else if (rel.status === "pending_sent") {
+    friendLabel = "Cancel friend request";
+  } else if (rel.status === "pending_received") {
+    friendLabel = "Accept friend request";
+  }
+
+  const mediaCount = details.photos.length + details.files.length + details.voiceNotes.length + details.sharedPosts.length;
+  const linksCount = details.links.length + (details.pinnedMessage ? 1 : 0);
+
+  const mediaTabHtml = `
+    <div>
+      <div class="details-section-label">Photos (${details.photos.length})</div>
+      ${
+        details.photos.length
+          ? `<div class="details-media-grid">
+              ${details.photos
+                .map(
+                  (p) => `
+                  <button class="details-media-tile" type="button" data-preview-image-url="${escapeHtml(p.url)}" data-preview-caption="${escapeHtml(p.caption)}" aria-label="Open shared photo">
+                    <img src="${escapeHtml(p.url)}" alt="${escapeHtml(p.caption || "Shared photo")}" loading="lazy" referrerpolicy="no-referrer">
+                  </button>
+                `
+                )
+                .join("")}
+            </div>`
+          : `<p class="details-empty-note">No shared photos yet.</p>`
+      }
+    </div>
+    <div>
+      <div class="details-section-label">Files (${details.files.length})</div>
+      ${
+        details.files.length
+          ? `<div class="details-list">
+              ${details.files
+                .map(
+                  (f) => `
+                  <a class="details-list-item" href="${escapeHtml(f.url)}" target="_blank" rel="noopener noreferrer" download="${escapeHtml(f.fileName)}">
+                    <span class="bubble-file-icon"><i class="fa-regular fa-file-lines" aria-hidden="true"></i></span>
+                    <span class="details-list-meta">
+                      <strong>${escapeHtml(f.fileName)}</strong>
+                      <span>${escapeHtml(formatFileSize(f.fileSizeBytes))} · ${escapeHtml(formatTime(f.createdAt))}</span>
+                    </span>
+                    <i class="fa-solid fa-download" aria-hidden="true"></i>
+                  </a>
+                `
+                )
+                .join("")}
+            </div>`
+          : `<p class="details-empty-note">No files shared yet.</p>`
+      }
+    </div>
+    ${
+      details.voiceNotes.length
+        ? `<div>
+            <div class="details-section-label">Voice notes (${details.voiceNotes.length})</div>
+            <div class="details-list">
+              ${details.voiceNotes
+                .map(
+                  (v) => `
+                  <button class="details-list-item" type="button" data-play-voice="${escapeHtml(v.id)}" data-voice-url="${escapeHtml(v.url)}">
+                    <span class="voice-play-btn"><i class="fa-solid ${state.activeAudio.msgId === v.id ? "fa-pause" : "fa-play"}" aria-hidden="true"></i></span>
+                    <span class="details-list-meta">
+                      <strong>Voice note · ${escapeHtml(formatDurationClock(v.durationSec))}</strong>
+                      <span>${escapeHtml(v.senderName || partner.displayName)} · ${escapeHtml(formatTime(v.createdAt))}</span>
+                    </span>
+                  </button>
+                `
+                )
+                .join("")}
+            </div>
+          </div>`
+        : ""
+    }
+    ${
+      details.sharedPosts.length
+        ? `<div>
+            <div class="details-section-label">Shared posts (${details.sharedPosts.length})</div>
+            <div class="details-list">
+              ${details.sharedPosts
+                .map(
+                  (sp) => `
+                  <button class="details-list-item" type="button" data-open-shared-post="${escapeHtml(sp.postId)}">
+                    <i class="fa-regular fa-images" aria-hidden="true"></i>
+                    <span class="details-list-meta">
+                      <strong>@${escapeHtml(sp.authorUsername)}'s post</strong>
+                      <span>${escapeHtml(sp.caption || formatTime(sp.createdAt))}</span>
+                    </span>
+                    <i class="fa-solid fa-chevron-right" aria-hidden="true"></i>
+                  </button>
+                `
+                )
+                .join("")}
+            </div>
+          </div>`
+        : ""
+    }
+  `;
+
+  const linksTabHtml = `
+    <div>
+      <div class="details-section-label">Pinned message</div>
+      ${
+        details.pinnedMessage
+          ? `<div class="details-list-item">
+              <i class="fa-solid fa-thumbtack" aria-hidden="true"></i>
+              <span class="details-list-meta">
+                <strong>${escapeHtml(formatThreadSnippet(details.pinnedMessage, "Pinned message"))}</strong>
+                <span>${escapeHtml(formatTime(details.pinnedMessage.createdAt))}</span>
+              </span>
+              <button class="ghost-button compact" type="button" data-details-action="unpin">Unpin</button>
+            </div>`
+          : `<p class="details-empty-note">No pinned message. Tap … on any message to pin it.</p>`
+      }
+    </div>
+    <div>
+      <div class="details-section-label">Shared links (${details.links.length})</div>
+      ${
+        details.links.length
+          ? `<div class="details-list">
+              ${details.links
+                .map(
+                  (l) => `
+                  <a class="details-list-item" href="${escapeHtml(l.url)}" target="_blank" rel="noopener noreferrer">
+                    <i class="fa-solid fa-link" aria-hidden="true"></i>
+                    <span class="details-list-meta">
+                      <strong>${escapeHtml(l.url)}</strong>
+                      <span>${escapeHtml(formatTime(l.createdAt))}</span>
+                    </span>
+                    <i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i>
+                  </a>
+                `
+                )
+                .join("")}
+            </div>`
+          : `<p class="details-empty-note">Links shared in this chat will appear here.</p>`
+      }
+    </div>
+  `;
+
+  body.innerHTML = `
+    <div class="details-profile-card">
+      <span class="avatar avatar-large">${partner.photoURL ? `<img src="${escapeHtml(partner.photoURL)}" alt="" referrerpolicy="no-referrer">` : escapeHtml(initials(partner.displayName))}</span>
+      <strong>${escapeHtml(partner.displayName)}</strong>
+      <span class="details-profile-handle">${partner.username ? `@${escapeHtml(partner.username)}` : ""}</span>
+      ${partnerBio ? `<p class="details-profile-bio">${escapeHtml(partnerBio)}</p>` : ""}
+      <div class="details-quick-grid">
+        <button class="details-quick-btn" type="button" data-details-action="call-audio">
+          <i class="fa-solid fa-phone" aria-hidden="true"></i>
+          <span>Audio</span>
+        </button>
+        <button class="details-quick-btn" type="button" data-details-action="call-video">
+          <i class="fa-solid fa-video" aria-hidden="true"></i>
+          <span>Video</span>
+        </button>
+        <button class="details-quick-btn ${muted ? "active" : ""}" type="button" data-details-action="toggle-mute">
+          <i class="fa-solid ${muted ? "fa-bell-slash" : "fa-bell"}" aria-hidden="true"></i>
+          <span>${muted ? "Muted" : "Mute"}</span>
+        </button>
+        <button class="details-quick-btn" type="button" data-details-action="view-profile" ${partnerUid ? "" : "disabled"}>
+          <i class="fa-regular fa-user" aria-hidden="true"></i>
+          <span>Profile</span>
+        </button>
+      </div>
+    </div>
+
+    <div class="details-tabs" role="tablist" aria-label="Shared chat content">
+      <button class="details-tab-btn ${state.chatDetailsTab === "media" ? "active" : ""}" type="button" data-details-tab="media">Media & Files (${mediaCount})</button>
+      <button class="details-tab-btn ${state.chatDetailsTab === "links" ? "active" : ""}" type="button" data-details-tab="links">Pinned & Links (${linksCount})</button>
+    </div>
+
+    ${state.chatDetailsTab === "media" ? mediaTabHtml : linksTabHtml}
+
+    <div class="details-actions-stack">
+      <button class="details-action-row" type="button" data-details-action="toggle-mute">
+        <span><i class="fa-solid ${muted ? "fa-bell" : "fa-bell-slash"}" aria-hidden="true"></i> ${muted ? "Unmute alerts" : "Mute alerts"}</span>
+        <span>${muted ? "Off" : "On"}</span>
+      </button>
+      <button class="details-action-row danger" type="button" data-details-action="clear-chat">
+        <span><i class="fa-regular fa-trash-can" aria-hidden="true"></i> Clear chat</span>
+      </button>
+      ${
+        partnerUid
+          ? `<button class="details-action-row ${friendDanger ? "danger" : ""}" type="button" data-details-action="friend-action">
+              <span><i class="fa-solid fa-user-group" aria-hidden="true"></i> ${escapeHtml(friendLabel)}</span>
+            </button>`
+          : ""
+      }
+    </div>
+  `;
+}
+
+function renderPendingAttachmentBar() {
+  const bar = $("#chatAttachmentBar");
+  const preview = $("#chatAttachmentPreview");
+  const caption = $("#chatAttachmentCaption");
+  if (!bar || !preview) return;
+  const att = state.pendingChatAttachment;
+  if (!att) {
+    bar.hidden = true;
+    preview.innerHTML = "";
+    if (caption) caption.value = "";
+    return;
+  }
+  bar.hidden = false;
+  if (att.type === "photo" && att.previewUrl) {
+    preview.innerHTML = `
+      <img src="${escapeHtml(att.previewUrl)}" alt="Photo preview">
+      <div class="chat-attachment-file-badge">
+        <strong>${escapeHtml(att.fileName || "Photo")}</strong>
+        <span>${escapeHtml(formatFileSize(att.fileSizeBytes))}</span>
+      </div>
+    `;
+  } else {
+    preview.innerHTML = `
+      <div class="chat-attachment-file-badge">
+        <i class="fa-regular fa-file-lines" aria-hidden="true"></i>
+        <div style="min-width:0">
+          <strong>${escapeHtml(att.fileName || "Attachment")}</strong>
+          <span>${escapeHtml(formatFileSize(att.fileSizeBytes))}</span>
+        </div>
+      </div>
+    `;
+  }
+}
+
+function updateVoicePlaybackDom() {
+  const activeId = state.activeAudio.msgId;
+  $$("[data-play-voice]").forEach((btn) => {
+    const playing = btn.dataset.playVoice === activeId;
+    btn.setAttribute("aria-label", playing ? "Pause voice note" : "Play voice note");
+    const icon = btn.querySelector("i");
+    if (icon) icon.className = `fa-solid ${playing ? "fa-pause" : "fa-play"}`;
+  });
+  if (!activeId) {
+    $$(".voice-wave-bar").forEach((bar) => {
+      bar.classList.remove("active");
+    });
+  }
+}
+
+function stopActiveVoicePlayback() {
+  if (state.activeAudio.audio) {
+    try {
+      state.activeAudio.audio.pause();
+      state.activeAudio.audio.src = "";
+    } catch {
+      // Ignore audio stop failure
+    }
+  }
+  state.activeAudio = { audio: null, msgId: null, timer: null };
+  updateVoicePlaybackDom();
+}
+
+function toggleVoicePlayback(msgId, url) {
+  if (!msgId || !url) return;
+  if (state.activeAudio.msgId === msgId && state.activeAudio.audio) {
+    stopActiveVoicePlayback();
+    return;
+  }
+  stopActiveVoicePlayback();
+  const audio = new Audio(url);
+  state.activeAudio = { audio, msgId, timer: null };
+  audio.addEventListener("timeupdate", () => {
+    if (state.activeAudio.msgId !== msgId) return;
+    const ratio =
+      audio.duration && Number.isFinite(audio.duration)
+        ? Math.min(1, Math.max(0, audio.currentTime / audio.duration))
+        : 0;
+    const bars = $$(`[data-voice-row="${CSS.escape(msgId)}"] .voice-wave-bar`);
+    const activeCount = Math.ceil(ratio * bars.length);
+    bars.forEach((bar, i) => {
+      bar.classList.toggle("active", i < activeCount);
+    });
+  });
+  audio.addEventListener("ended", stopActiveVoicePlayback);
+  audio.addEventListener("error", () => {
+    stopActiveVoicePlayback();
+    showToast("Could not play voice note.");
+  });
+  updateVoicePlaybackDom();
+  audio.play().catch(() => {
+    stopActiveVoicePlayback();
+    showToast("Tap play again to listen.");
+  });
+}
+
+function formatChatTextHtml(text = "") {
+  const segments = linkifyTextSegments(text);
+  if (!segments.length) return "";
+  return segments
+    .map((seg) =>
+      seg.type === "url"
+        ? `<a class="bubble-link" href="${escapeHtml(seg.href)}" target="_blank" rel="noopener noreferrer">${escapeHtml(seg.value)}</a>`
+        : escapeHtml(seg.value)
+    )
+    .join("");
+}
+
+function updateChatScrollBottomButton() {
+  const container = $("#chatMessages");
+  const btn = $("#chatScrollBottomBtn");
+  if (!container || !btn) return;
+  const distFromBottom = container.scrollHeight - container.scrollTop - container.clientHeight;
+  btn.hidden = distFromBottom < 140;
+}
+
 function renderChatThread() {
   const thread = state.threads.find((t) => t.id === state.activeThreadId);
   if (!thread) {
     $("#chatEmptyState").hidden = false;
     $("#chatActiveWrap").hidden = true;
+    if ($("#chatDetailsDrawer")) $("#chatDetailsDrawer").hidden = true;
+    if ($("#chatScrollBottomBtn")) $("#chatScrollBottomBtn").hidden = true;
     return;
   }
   $("#chatEmptyState").hidden = true;
@@ -2047,14 +2524,26 @@ function renderChatThread() {
     scheduleTypingExpiryRefresh(thread, partnerUid);
   }
 
+  const muted = Boolean(thread.mutedBy?.[currentUid]);
   setAvatar($("#chatThreadAvatar"), partner.displayName, partner.photoURL);
   $("#chatThreadName").textContent = partner.displayName;
-  $("#chatThreadSub").textContent = partnerTyping
-    ? "Typing…"
-    : partner.username
-      ? `@${partner.username}`
-      : "";
+  const subEl = $("#chatThreadSub");
+  if (subEl) {
+    subEl.classList.toggle("is-typing", partnerTyping);
+    if (partnerTyping) {
+      subEl.textContent = "Typing…";
+    } else if (partner.username && muted) {
+      subEl.textContent = `@${partner.username} · Muted`;
+    } else if (partner.username) {
+      subEl.textContent = `@${partner.username}`;
+    } else {
+      subEl.textContent = muted ? "Muted" : "";
+    }
+  }
   $("#chatThreadProfileBtn").dataset.partnerUid = partnerUid || "";
+
+  renderPendingAttachmentBar();
+  renderChatDetailsDrawer(thread, partner, partnerUid);
 
   const msgs = Array.isArray(thread.messages) ? thread.messages : [];
   const pinnedMsg = thread.pinnedMessageId
@@ -2062,25 +2551,38 @@ function renderChatThread() {
     : null;
   $("#pinnedBanner").hidden = !pinnedMsg;
   if (pinnedMsg) {
-    $("#pinnedBannerText").textContent = formatThreadSnippet(pinnedMsg, "Pinned photo");
+    $("#pinnedBannerText").textContent = formatThreadSnippet(pinnedMsg, "Pinned message");
   }
 
   if (state.replyingTo && state.replyingTo.threadId === thread.id) {
     const replyAuthor = resolveAuthor(state.replyingTo.senderUid, { displayName: state.replyingTo.senderName });
     $("#replyPreviewBar").hidden = false;
     $("#replyPreviewSender").textContent = replyAuthor.displayName;
-    $("#replyPreviewText").textContent = state.replyingTo.text || "Photo";
+    $("#replyPreviewText").textContent = state.replyingTo.text || "Attachment";
   } else {
     $("#replyPreviewBar").hidden = true;
   }
 
   const msgContainer = $("#chatMessages");
+  const partnerAvatarHtml = partner.photoURL
+    ? `<img src="${escapeHtml(partner.photoURL)}" alt="" referrerpolicy="no-referrer">`
+    : escapeHtml(initials(partner.displayName));
+
   const typingHtml = partnerTyping
-    ? `<div class="typing-indicator-row" aria-label="${escapeHtml(partner.displayName)} is typing"><div class="typing-bubble"><span class="typing-dot"></span><span class="typing-dot"></span><span class="typing-dot"></span></div></div>`
+    ? `<div class="typing-indicator-row" aria-label="${escapeHtml(partner.displayName)} is typing">
+        <span class="avatar avatar-xs msg-avatar">${partnerAvatarHtml}</span>
+        <div class="typing-bubble"><span class="typing-dot"></span><span class="typing-dot"></span><span class="typing-dot"></span></div>
+      </div>`
     : "";
 
   if (!msgs.length && !partnerTyping) {
-    msgContainer.innerHTML = `<div style="margin:auto;text-align:center;color:var(--ink-muted);font-size:13px">Say hello to ${escapeHtml(partner.displayName)}.</div>`;
+    msgContainer.innerHTML = `
+      <div class="chat-thread-starter">
+        <span class="avatar avatar-large">${partnerAvatarHtml}</span>
+        <strong>${escapeHtml(partner.displayName)}</strong>
+        <span>${partner.username ? `@${escapeHtml(partner.username)} · ` : ""}Say hello to start the conversation.</span>
+      </div>`;
+    if ($("#chatScrollBottomBtn")) $("#chatScrollBottomBtn").hidden = true;
     return;
   }
 
@@ -2095,73 +2597,205 @@ function renderChatThread() {
   }
   const readStatus = getLastOutgoingReadStatus(thread, currentUid, partnerUid);
 
-  msgContainer.innerHTML =
-    msgs
-      .map((msg, idx) => {
-        const mine = msg.senderUid ? msg.senderUid === currentUid : msg.from === "outgoing";
-        const replyName = msg.replyTo
-          ? resolveAuthor(msg.replyTo.senderUid, { displayName: msg.replyTo.senderName }).displayName
+  let prevDayLabel = "";
+  const streamHtml = msgs
+    .map((msg, idx) => {
+      const mine = msg.senderUid ? msg.senderUid === currentUid : msg.from === "outgoing";
+      const prevMsg = idx > 0 ? msgs[idx - 1] : null;
+      const nextMsg = idx < msgs.length - 1 ? msgs[idx + 1] : null;
+      const prevMine = prevMsg ? (prevMsg.senderUid ? prevMsg.senderUid === currentUid : prevMsg.from === "outgoing") : false;
+      const nextMine = nextMsg ? (nextMsg.senderUid ? nextMsg.senderUid === currentUid : nextMsg.from === "outgoing") : false;
+
+      const samePrev = isSameMessageGroup(prevMsg, msg, prevMine, mine);
+      const sameNext = isSameMessageGroup(msg, nextMsg, mine, nextMine);
+      const groupPos = !samePrev && !sameNext
+        ? "group-single"
+        : !samePrev && sameNext
+          ? "group-start"
+          : samePrev && sameNext
+            ? "group-mid"
+            : "group-end";
+      const showClusterTail = groupPos === "group-single" || groupPos === "group-end";
+
+      const dayLabel = formatChatDayLabel(msg.createdAt);
+      const dayDividerHtml =
+        dayLabel && dayLabel !== prevDayLabel
+          ? `<div class="chat-day-divider"><span>${escapeHtml(dayLabel)}</span></div>`
           : "";
-        const shared = parseSharedPostMessage(msg.text || "");
-        const linkedPost = shared ? state.posts.find((p) => p.id === shared.postId) : null;
-        const thumbSrc = msg.imageURL || linkedPost?.imageURL || "";
+      if (dayLabel) prevDayLabel = dayLabel;
 
-        const contentHtml = shared
-          ? `
-            <button class="bubble-shared-post" type="button" data-open-shared-post="${escapeHtml(shared.postId)}" aria-label="Open post by @${escapeHtml(shared.authorUsername)}">
-              <div class="bubble-shared-head">
-                <span>@${escapeHtml(shared.authorUsername)}</span>
-                <i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i>
-              </div>
-              ${thumbSrc ? `<img class="bubble-shared-thumb" src="${escapeHtml(thumbSrc)}" alt="Shared post" referrerpolicy="no-referrer">` : ""}
-              ${shared.caption ? `<p class="bubble-shared-caption">${escapeHtml(shared.caption)}</p>` : ""}
-            </button>
-          `
-          : `
-            ${msg.imageURL ? `<img class="bubble-photo" src="${escapeHtml(msg.imageURL)}" alt="Shared photo" referrerpolicy="no-referrer">` : ""}
-            ${msg.text ? `<span>${escapeHtml(msg.text)}</span>` : ""}
-          `;
+      const replyName = msg.replyTo
+        ? resolveAuthor(msg.replyTo.senderUid, { displayName: msg.replyTo.senderName }).displayName
+        : "";
+      const shared = parseSharedPostMessage(msg.text || "");
+      const linkedPost = shared ? state.posts.find((p) => p.id === shared.postId) : null;
+      const thumbSrc = msg.imageURL || linkedPost?.imageURL || "";
 
-        const reactionsHtml = (msg.reactions || []).length
-          ? `<div class="msg-reactions">
-              ${msg.reactions
-                .map(
-                  (r) =>
-                    `<button class="reaction-btn ${r.users.includes(currentUid) ? "mine" : ""}" type="button" data-toggle-react="${escapeHtml(r.emoji)}" data-msg-id="${escapeHtml(msg.id)}">${escapeHtml(r.emoji)} <span>${r.users.length}</span></button>`
-                )
-                .join("")}
-            </div>`
-          : "";
+      const isCall = Boolean(msg.kind === "call" || msg.callType);
+      const isAudio = Boolean(msg.kind === "audio" || msg.audioURL);
+      const isFile = Boolean(msg.kind === "file" || msg.fileURL);
+      const isEmojiOnly = Boolean(
+        !isCall &&
+          !isAudio &&
+          !isFile &&
+          !shared &&
+          !msg.imageURL &&
+          !msg.replyTo &&
+          isSingleEmojiMessage(msg.text || "")
+      );
+      const hasMediaOnly = Boolean(!isCall && !isAudio && !isFile && (msg.imageURL || shared));
 
-        const statusHtml =
-          idx === lastOutgoingIndex && readStatus
-            ? `<div class="msg-status-meta ${readStatus === "seen" ? "seen" : ""}">${
-                readStatus === "seen"
-                  ? `<i class="fa-solid fa-check-double" aria-hidden="true"></i> Seen`
-                  : "Sent"
-              }</div>`
-            : "";
-
-        return `
-          <div class="msg-row ${mine ? "outgoing" : "incoming"}" data-msg-id="${escapeHtml(msg.id)}">
-            <div class="msg-stack">
-              <div class="msg-bubble-wrap">
-                <div class="bubble">
-                  ${msg.replyTo ? `<div class="bubble-reply-quote"><strong>${escapeHtml(replyName)}</strong>: ${escapeHtml(msg.replyTo.text || "Photo")}</div>` : ""}
-                  ${contentHtml}
-                </div>
-                <button class="msg-action-trigger" type="button" data-msg-menu="${escapeHtml(msg.id)}" aria-label="Message options">
-                  <i class="fa-solid fa-ellipsis" aria-hidden="true"></i>
-                </button>
-              </div>
-              ${reactionsHtml}
-              ${statusHtml}
+      let contentHtml = "";
+      if (isCall) {
+        const isVideo = msg.callType === "video";
+        const missed = msg.callStatus === "missed" || msg.callStatus === "declined";
+        const label = formatCallLogText(msg);
+        contentHtml = `
+          <div class="bubble-call-log">
+            <span class="bubble-call-icon ${missed ? "missed" : ""}">
+              <i class="fa-solid ${isVideo ? "fa-video" : "fa-phone"}" aria-hidden="true"></i>
+            </span>
+            <div class="bubble-call-meta">
+              <strong>${escapeHtml(label)}</strong>
+              <span>${escapeHtml(formatClockTime(msg.createdAt) || formatTime(msg.createdAt))}</span>
             </div>
           </div>
         `;
-      })
-      .join("") + typingHtml;
-  msgContainer.scrollTop = msgContainer.scrollHeight;
+      } else if (isAudio) {
+        const playing = state.activeAudio.msgId === msg.id;
+        const waveBars = computeVoiceWaveformBars(msg.id, 18);
+        contentHtml = `
+          <div class="bubble-voice" data-voice-row="${escapeHtml(msg.id)}">
+            <button class="voice-play-btn" type="button" data-play-voice="${escapeHtml(msg.id)}" data-voice-url="${escapeHtml(msg.audioURL || "")}" aria-label="${playing ? "Pause voice note" : "Play voice note"}">
+              <i class="fa-solid ${playing ? "fa-pause" : "fa-play"}" aria-hidden="true"></i>
+            </button>
+            <div class="voice-waveform" aria-hidden="true">
+              ${waveBars
+                .map(
+                  (h) =>
+                    `<span class="voice-wave-bar" style="height:${Math.round(h * 22)}px"></span>`
+                )
+                .join("")}
+            </div>
+            <span class="voice-duration">${escapeHtml(formatDurationClock(msg.audioDurationSec || 0))}</span>
+          </div>
+        `;
+      } else if (isFile) {
+        contentHtml = `
+          <a class="bubble-file" href="${escapeHtml(msg.fileURL || "#")}" target="_blank" rel="noopener noreferrer" download="${escapeHtml(msg.fileName || "attachment")}">
+            <span class="bubble-file-icon"><i class="fa-regular fa-file-lines" aria-hidden="true"></i></span>
+            <span class="bubble-file-meta">
+              <strong>${escapeHtml(msg.fileName || "Attachment")}</strong>
+              <span>${escapeHtml(formatFileSize(msg.fileSizeBytes || 0))}</span>
+            </span>
+            <i class="fa-solid fa-download" aria-hidden="true"></i>
+          </a>
+          ${msg.text ? `<div class="bubble-text-body bubble-file-caption">${formatChatTextHtml(msg.text)}</div>` : ""}
+        `;
+      } else if (shared) {
+        contentHtml = `
+          <button class="bubble-shared-post" type="button" data-open-shared-post="${escapeHtml(shared.postId)}" aria-label="Open post by @${escapeHtml(shared.authorUsername)}">
+            <div class="bubble-shared-head">
+              <span>@${escapeHtml(shared.authorUsername)}</span>
+              <i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i>
+            </div>
+            ${thumbSrc ? `<img class="bubble-shared-thumb" src="${escapeHtml(thumbSrc)}" alt="Shared post" referrerpolicy="no-referrer">` : ""}
+            ${shared.caption ? `<p class="bubble-shared-caption">${escapeHtml(shared.caption)}</p>` : ""}
+          </button>
+        `;
+      } else if (isEmojiOnly) {
+        contentHtml = `<span class="bubble-emoji-glyph">${escapeHtml(String(msg.text || "").trim())}</span>`;
+      } else {
+        contentHtml = `
+          ${msg.imageURL ? `<img class="bubble-photo" src="${escapeHtml(msg.imageURL)}" alt="Shared photo" data-preview-image-url="${escapeHtml(msg.imageURL)}" data-preview-caption="${escapeHtml(msg.text || "")}" referrerpolicy="no-referrer">` : ""}
+          ${msg.text ? `<div class="bubble-text-body">${formatChatTextHtml(msg.text)}</div>` : ""}
+        `;
+      }
+
+      const reactionsHtml = (msg.reactions || []).length
+        ? `<div class="msg-reactions">
+            ${msg.reactions
+              .map(
+                (r) =>
+                  `<button class="reaction-btn ${r.users.includes(currentUid) ? "mine" : ""}" type="button" data-toggle-react="${escapeHtml(r.emoji)}" data-msg-id="${escapeHtml(msg.id)}">${escapeHtml(r.emoji)} <span>${r.users.length}</span></button>`
+              )
+              .join("")}
+          </div>`
+        : "";
+
+      const clockStr = formatClockTime(msg.createdAt);
+      const showReceipt = idx === lastOutgoingIndex && readStatus;
+      const metaHtml =
+        showClusterTail || showReceipt
+          ? `<div class="msg-cluster-meta">
+              ${showClusterTail && clockStr ? `<time class="msg-time">${escapeHtml(clockStr)}</time>` : ""}
+              ${
+                showReceipt
+                  ? `<span class="msg-status-meta ${readStatus === "seen" ? "seen" : ""}">${
+                      readStatus === "seen"
+                        ? `<i class="fa-solid fa-check-double" aria-hidden="true"></i> Seen`
+                        : "Sent"
+                    }</span>`
+                  : ""
+              }
+            </div>`
+          : "";
+
+      const avatarSlotHtml = !mine
+        ? showClusterTail
+          ? `<span class="avatar avatar-xs msg-avatar">${partnerAvatarHtml}</span>`
+          : `<span class="msg-avatar-spacer" aria-hidden="true"></span>`
+        : "";
+
+      const bubbleClass = [
+        "bubble",
+        isEmojiOnly ? "bubble-emoji" : "",
+        hasMediaOnly ? "bubble-has-media" : "",
+        isCall ? "bubble-call-card" : ""
+      ]
+        .filter(Boolean)
+        .join(" ");
+
+      return `
+        ${dayDividerHtml}
+        <div class="msg-row ${mine ? "outgoing" : "incoming"} ${groupPos}" data-msg-id="${escapeHtml(msg.id)}">
+          ${avatarSlotHtml}
+          <div class="msg-stack">
+            <div class="msg-bubble-wrap">
+              <div class="${bubbleClass}" data-bubble-msg-id="${escapeHtml(msg.id)}">
+                ${msg.replyTo ? `<div class="bubble-reply-quote"><strong>${escapeHtml(replyName)}</strong><span>${escapeHtml(msg.replyTo.text || "Attachment")}</span></div>` : ""}
+                ${contentHtml}
+              </div>
+              <div class="msg-hover-actions">
+                <button class="msg-action-trigger msg-quick-heart" type="button" data-quick-heart-msg="${escapeHtml(msg.id)}" aria-label="Heart message" title="Heart">
+                  <i class="fa-regular fa-heart" aria-hidden="true"></i>
+                </button>
+                <button class="msg-action-trigger" type="button" data-msg-menu="${escapeHtml(msg.id)}" aria-label="Message options" title="More">
+                  <i class="fa-solid fa-ellipsis" aria-hidden="true"></i>
+                </button>
+              </div>
+            </div>
+            ${reactionsHtml}
+            ${metaHtml}
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  msgContainer.innerHTML = streamHtml + typingHtml;
+  const scrollToBottomNow = () => {
+    msgContainer.scrollTop = msgContainer.scrollHeight;
+    updateChatScrollBottomButton();
+  };
+  scrollToBottomNow();
+  requestAnimationFrame(scrollToBottomNow);
+  msgContainer.querySelectorAll("img").forEach((img) => {
+    if (!img.complete) {
+      img.addEventListener("load", scrollToBottomNow, { once: true });
+    }
+  });
+  updateVoicePlaybackDom();
 }
 
 async function startOrOpenThread(
@@ -2172,6 +2806,7 @@ async function startOrOpenThread(
     const prev = state.threads.find((t) => t.id === state.activeThreadId);
     if (prev) signalTyping(prev, false);
   }
+  state.pendingChatAttachment = null;
   if (state.mode === "firebase" && state.firebase) {
     if (!state.user) {
       openAuth("login");
@@ -2199,11 +2834,18 @@ async function startOrOpenThread(
           lastAt: mods.serverTimestamp(),
           pinnedMessageId: null,
           lastReadAt: { [state.user.uid]: mods.serverTimestamp() },
+          unreadCounts: { [state.user.uid]: 0, [uid]: 0 },
+          mutedBy: {},
           hiddenFor: {},
           typing: {}
         });
+      } else if (snap.data()?.hiddenFor?.[state.user.uid]) {
+        await mods.updateDoc(convRef, {
+          [`hiddenFor.${state.user.uid}`]: 0
+        });
       }
       if (!thread) {
+        const docData = snap.exists() ? snap.data() : {};
         thread = {
           id: threadId,
           uid,
@@ -2211,17 +2853,23 @@ async function startOrOpenThread(
           name: displayName || username || "Friend",
           username: sanitizeUsername(username || displayName || "friend"),
           photoURL,
-          lastMessage: snap.exists() ? snap.data().lastMessage || "" : "",
-          lastSenderUid: snap.exists() ? snap.data().lastSenderUid || "" : "",
-          lastAt: snap.exists() ? snap.data().lastAt || Date.now() : Date.now(),
-          lastReadAt: snap.exists() ? snap.data().lastReadAt || {} : {},
-          typing: snap.exists() ? snap.data().typing || {} : {},
-          pinnedMessageId: snap.exists() ? snap.data().pinnedMessageId || null : null,
+          lastMessage: docData.lastMessage || "",
+          lastSenderUid: docData.lastSenderUid || "",
+          lastAt: docData.lastAt || Date.now(),
+          lastReadAt: docData.lastReadAt || {},
+          unreadCounts: docData.unreadCounts || {},
+          mutedBy: docData.mutedBy || {},
+          hiddenFor: { ...(docData.hiddenFor || {}), [state.user.uid]: 0 },
+          typing: docData.typing || {},
+          pinnedMessageId: docData.pinnedMessageId || null,
           messages: []
         };
         state.threads.unshift(thread);
+      } else {
+        thread.hiddenFor = { ...(thread.hiddenFor || {}), [state.user.uid]: 0 };
       }
       state.activeThreadId = threadId;
+      saveUserExtras();
       subscribeActiveThreadMessages(db, mods, threadId);
       if (switchView) {
         setView("messages", { mobilePane: "chat" });
@@ -2249,6 +2897,8 @@ async function startOrOpenThread(
       username: cleanUser,
       photoURL,
       unread: 0,
+      unreadCounts: {},
+      mutedBy: {},
       lastAt: Date.now(),
       pinnedMessageId: null,
       messages: []
@@ -2257,6 +2907,7 @@ async function startOrOpenThread(
     saveUserExtras();
   }
   state.activeThreadId = thread.id;
+  saveUserExtras();
   if (switchView) {
     setView("messages", { mobilePane: "chat" });
   }
@@ -2728,16 +3379,144 @@ function requestDeletePost(postId) {
 }
 
 // ---------- Profile & Profile Picture Editing ----------
+function syncAvatarPreviewMeta() {
+  const nameEl = $("#editPreviewName");
+  const handleEl = $("#editPreviewHandle");
+  const rawName = $("#editDisplayName")?.value?.trim() || "";
+  const rawHandle = sanitizeUsername($("#editUsername")?.value || "");
+  if (nameEl) {
+    nameEl.textContent = rawName || state.profile?.displayName || state.user?.displayName || "Your name";
+  }
+  if (handleEl) {
+    handleEl.textContent = `@${rawHandle || "username"}`;
+  }
+  if (!state.selectedAvatarFile && (state.avatarRemoved || !state.selectedAvatarDataUrl)) {
+    setAvatar(
+      $("#editAvatarPreview"),
+      rawName || state.profile?.displayName || state.user?.displayName || "Y",
+      state.avatarRemoved ? "" : state.selectedAvatarDataUrl || ""
+    );
+  }
+}
+
+function resetAvatarCropState() {
+  state.avatarCrop = {
+    zoom: 1,
+    panX: 0,
+    panY: 0,
+    naturalWidth: 0,
+    naturalHeight: 0,
+    frameSize: 220
+  };
+  if ($("#avatarCropZoom")) $("#avatarCropZoom").value = "1";
+}
+
+function renderAvatarCropPreview() {
+  const stage = $("#avatarCropStage");
+  const img = $("#avatarCropImg");
+  const preview = $("#editAvatarPreview");
+  if (!stage || !img || !state.avatarCrop.naturalWidth || !state.avatarCrop.naturalHeight) return;
+
+  const frameSize = Math.max(160, Math.min(240, stage.clientWidth || 220));
+  state.avatarCrop.frameSize = frameSize;
+
+  const geom = computeCropGeometry({
+    naturalWidth: state.avatarCrop.naturalWidth,
+    naturalHeight: state.avatarCrop.naturalHeight,
+    frameWidth: frameSize,
+    frameHeight: frameSize,
+    zoom: state.avatarCrop.zoom,
+    panX: state.avatarCrop.panX,
+    panY: state.avatarCrop.panY
+  });
+
+  state.avatarCrop.panX = geom.panX;
+  state.avatarCrop.panY = geom.panY;
+  state.avatarCrop.zoom = geom.zoom;
+
+  img.style.width = `${geom.drawW}px`;
+  img.style.height = `${geom.drawH}px`;
+  img.style.left = `${geom.left}px`;
+  img.style.top = `${geom.top}px`;
+  if ($("#avatarCropZoom")) $("#avatarCropZoom").value = String(geom.zoom);
+
+  if (preview && img.complete && img.naturalWidth > 0) {
+    try {
+      const c = document.createElement("canvas");
+      c.width = 116;
+      c.height = 116;
+      const ctx = c.getContext("2d");
+      ctx.drawImage(img, geom.sx, geom.sy, geom.sw, geom.sh, 0, 0, 116, 116);
+      setAvatar(preview, $("#editDisplayName")?.value || "Y", c.toDataURL("image/jpeg", 0.88));
+    } catch {
+      setAvatar(preview, $("#editDisplayName")?.value || "Y", state.selectedAvatarDataUrl || "");
+    }
+  }
+}
+
+function exportCroppedAvatar(file, maxSize = 400) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error("Could not read this image."));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error("Invalid image file."));
+      img.onload = () => {
+        const nw = img.naturalWidth || img.width || 1;
+        const nh = img.naturalHeight || img.height || 1;
+        const frameSize = state.avatarCrop.frameSize || 220;
+        const geom = computeCropGeometry({
+          naturalWidth: nw,
+          naturalHeight: nh,
+          frameWidth: frameSize,
+          frameHeight: frameSize,
+          zoom: state.avatarCrop.zoom,
+          panX: state.avatarCrop.panX,
+          panY: state.avatarCrop.panY
+        });
+
+        const canvas = document.createElement("canvas");
+        canvas.width = maxSize;
+        canvas.height = maxSize;
+        const ctx = canvas.getContext("2d");
+        ctx.drawImage(img, geom.sx, geom.sy, geom.sw, geom.sh, 0, 0, maxSize, maxSize);
+        const dataUrl = canvas.toDataURL("image/jpeg", 0.88);
+        canvas.toBlob(
+          (blob) => {
+            if (!blob) {
+              reject(new Error("Could not export profile photo."));
+              return;
+            }
+            const croppedFile = new File([blob], "avatar.jpg", { type: "image/jpeg" });
+            resolve({ file: croppedFile, dataUrl });
+          },
+          "image/jpeg",
+          0.88
+        );
+      };
+      img.src = reader.result;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
 function openProfileEditor() {
   if (!state.user) {
     openAuth("login");
     return;
   }
   const p = state.profile || {};
-  const currentPhoto = p.photoURL || state.user.photoURL || "";
+  const currentPhoto = p.photoURL !== undefined ? p.photoURL : state.user.photoURL || "";
   state.selectedAvatarFile = null;
   state.selectedAvatarDataUrl = currentPhoto;
   state.avatarRemoved = false;
+  resetAvatarCropState();
+
+  if ($("#avatarCropWrap")) $("#avatarCropWrap").hidden = true;
+  if ($("#avatarCropImg")) {
+    $("#avatarCropImg").src = "";
+    $("#avatarCropImg").removeAttribute("style");
+  }
 
   setAvatar($("#editAvatarPreview"), p.displayName || state.user.displayName || "Y", currentPhoto);
   $("#removeAvatarBtn").hidden = !currentPhoto;
@@ -2746,6 +3525,7 @@ function openProfileEditor() {
   $("#editUsername").value = p.username || sanitizeUsername(state.user.email?.split("@")[0] || "member");
   $("#editBio").value = p.bio || "";
   $("#profileError").textContent = "";
+  syncAvatarPreviewMeta();
   openModal("profileModal");
 }
 
@@ -2767,11 +3547,12 @@ async function handleProfileSave(event) {
     let photoURL = state.avatarRemoved ? "" : state.profile?.photoURL || state.user?.photoURL || "";
 
     if (state.selectedAvatarFile) {
+      const cropped = await exportCroppedAvatar(state.selectedAvatarFile, 400);
       if (state.mode === "firebase") {
-        const uploaded = await uploadToCloudinary(state.selectedAvatarFile);
+        const uploaded = await uploadToCloudinary(cropped.file, "image");
         photoURL = uploaded.secure_url;
       } else {
-        photoURL = await compressImageToDataUrl(state.selectedAvatarFile, "none", 320);
+        photoURL = cropped.dataUrl;
       }
     }
 
@@ -2847,7 +3628,57 @@ async function handleProfileSave(event) {
   }
 }
 
+// ---------- WebRTC Call Controller ----------
+async function writeCallLog({ threadId, partner, callType, callStatus, callDurationSec = 0 }) {
+  await sendChatMessage(
+    {
+      kind: "call",
+      text: "",
+      callType: callType || "audio",
+      callStatus: callStatus || "ended",
+      callDurationSec: Number(callDurationSec) || 0
+    },
+    { threadId, partner }
+  );
+}
+
+const callCtrl = createCallController({
+  getState: () => state,
+  showToast,
+  resolveAuthor,
+  setAvatar,
+  writeCallLog,
+  $
+});
+
+function startCallForActiveThread(type = "audio") {
+  const thread = state.threads.find((t) => t.id === state.activeThreadId);
+  if (!thread) {
+    showToast("Open a conversation first.");
+    return;
+  }
+  const currentUid = state.user?.uid || "local-you";
+  const partnerUid = getPartnerUidFromThread(thread, currentUid);
+  const partner = resolveAuthor(partnerUid, {
+    displayName: thread.name,
+    username: thread.username,
+    photoURL: thread.photoURL
+  });
+  callCtrl.startCall({
+    thread,
+    partner: {
+      uid: partnerUid || thread.uid || "",
+      displayName: partner.displayName,
+      username: partner.username,
+      photoURL: partner.photoURL
+    },
+    type
+  });
+}
+
 // ---------- Firebase Bootstrap ----------
+let convHydrationSeq = 0;
+
 function clearUserFirebaseSubscriptions() {
   [
     "unsubscribeUsers",
@@ -2861,12 +3692,78 @@ function clearUserFirebaseSubscriptions() {
       state[key] = null;
     }
   });
+  callCtrl.clearCallSubscriptions();
   state.activeMessagesThreadId = null;
   state.alerts.seeded = { messages: false, requests: false, likes: false };
   state.alerts.seenMsgKeys.clear();
   state.alerts.seenRequestIds.clear();
   state.alerts.seenActivityKeys.clear();
   state.seededCommentPosts.clear();
+}
+
+async function hydrateFallbackThreads(db, fsMod, myUid, primaryThreads, seq) {
+  if (!myUid || !db || !fsMod) return;
+  const primaryIds = new Set((Array.isArray(primaryThreads) ? primaryThreads : []).map((t) => t.id));
+  const candidatePartnerUids = new Set();
+
+  state.threads.forEach((t) => {
+    const pUid = getPartnerUidFromThread(t, myUid);
+    if (pUid && pUid !== myUid) candidatePartnerUids.add(pUid);
+  });
+  (state.friendships || []).forEach((f) => {
+    if (!Array.isArray(f?.users) || !f.users.includes(myUid)) return;
+    const other = f.users.find((u) => u && u !== myUid);
+    if (other) candidatePartnerUids.add(other);
+  });
+  Object.keys(state.usersByUid || {}).slice(0, 45).forEach((uid) => {
+    if (uid && uid !== myUid) candidatePartnerUids.add(uid);
+  });
+
+  const missingThreadIds = [];
+  candidatePartnerUids.forEach((otherUid) => {
+    const tid = buildThreadId(myUid, otherUid);
+    if (tid && !primaryIds.has(tid)) missingThreadIds.push(tid);
+  });
+  if (!missingThreadIds.length) return;
+
+  const prevMsgs = new Map(state.threads.map((t) => [t.id, t.messages || []]));
+  const snaps = await Promise.allSettled(
+    missingThreadIds.slice(0, 30).map((tid) => fsMod.getDoc(fsMod.doc(db, "conversations", tid)))
+  );
+  if (seq !== convHydrationSeq || state.user?.uid !== myUid) return;
+
+  const fallbackThreads = [];
+  snaps.forEach((res) => {
+    if (res.status !== "fulfilled" || !res.value?.exists()) return;
+    const snapDoc = res.value;
+    const data = snapDoc.data();
+    if (!Array.isArray(data?.participants) || !data.participants.includes(myUid)) return;
+    if (shouldHideThreadForUser(data, myUid)) return;
+    const partnerUid = getPartnerUidFromThread(data, myUid);
+    const partner = resolveAuthor(partnerUid, {});
+    fallbackThreads.push({
+      id: snapDoc.id,
+      uid: partnerUid,
+      name: partner.displayName,
+      username: partner.username,
+      photoURL: partner.photoURL,
+      ...data,
+      messages: prevMsgs.get(snapDoc.id) || []
+    });
+  });
+
+  if (!fallbackThreads.length) return;
+  const merged = mergeHydratedThreads(state.threads, fallbackThreads, myUid);
+  state.threads = merged;
+  if (state.activeThreadId && merged.some((t) => t.id === state.activeThreadId)) {
+    subscribeActiveThreadMessages(db, fsMod, state.activeThreadId);
+  } else if (!state.activeThreadId && merged.length) {
+    state.activeThreadId = merged[0].id;
+    subscribeActiveThreadMessages(db, fsMod, state.activeThreadId);
+  }
+  saveUserExtras();
+  renderUnreadCounts();
+  if (state.view === "messages") renderMessagesView();
 }
 
 function subscribeFirebaseFriendships(db, fsMod) {
@@ -2910,6 +3807,9 @@ function subscribeFirebaseFriendships(db, fsMod) {
         });
       }
 
+      if (state.user?.uid) {
+        hydrateFallbackThreads(db, fsMod, state.user.uid, state.threads, convHydrationSeq);
+      }
       renderAll();
     },
     (err) => {
@@ -2946,6 +3846,9 @@ function subscribeFirebaseUsers(db, fsMod) {
       if (state.user?.uid && nextMap[state.user.uid]) {
         state.profile = { ...(state.profile || {}), ...nextMap[state.user.uid] };
       }
+      if (state.user?.uid) {
+        hydrateFallbackThreads(db, fsMod, state.user.uid, state.threads, convHydrationSeq);
+      }
       renderAll();
     },
     () => {
@@ -2980,6 +3883,7 @@ function subscribeActiveThreadMessages(db, fsMod, threadId) {
           from: data.senderUid === state.user?.uid ? "outgoing" : "incoming"
         };
       });
+      saveUserExtras();
       if (state.view === "messages" && state.activeThreadId === threadId) {
         renderMessagesView();
       }
@@ -3007,27 +3911,39 @@ function subscribeFirebaseConversations(db, fsMod) {
   state.unsubscribeConversations = fsMod.onSnapshot(
     convQuery,
     (snap) => {
-      const prevMsgs = new Map(state.threads.map((t) => [t.id, t.messages || []]));
+      convHydrationSeq += 1;
+      const seq = convHydrationSeq;
+      const prevMap = new Map(state.threads.map((t) => [t.id, t]));
       const myUid = state.user?.uid;
       const nextThreads = [];
 
       snap.docs.forEach((d) => {
         const data = d.data();
-        const hiddenAt = timestampToMs(data.hiddenFor?.[myUid]);
-        const lastAtMs = timestampToMs(data.lastAt);
-        if (hiddenAt > 0 && hiddenAt >= lastAtMs) return;
+        if (shouldHideThreadForUser(data, myUid)) return;
 
         const partnerUid = getPartnerUidFromThread(data, myUid);
         const partner = resolveAuthor(partnerUid, {});
-        nextThreads.push({
+        const prevThread = prevMap.get(d.id);
+        const threadObj = {
           id: d.id,
           uid: partnerUid,
           name: partner.displayName,
           username: partner.username,
           photoURL: partner.photoURL,
           ...data,
-          messages: prevMsgs.get(d.id) || []
-        });
+          messages: prevThread?.messages || []
+        };
+        if (prevThread?._markingRead) {
+          threadObj._markingRead = true;
+          threadObj.unreadCounts = { ...(threadObj.unreadCounts || {}), [myUid]: 0 };
+          if (timestampToMs(prevThread.lastReadAt?.[myUid]) > timestampToMs(threadObj.lastReadAt?.[myUid])) {
+            threadObj.lastReadAt = {
+              ...(threadObj.lastReadAt || {}),
+              [myUid]: prevThread.lastReadAt[myUid]
+            };
+          }
+        }
+        nextThreads.push(threadObj);
       });
 
       nextThreads.sort((a, b) => timestampToMs(b.lastAt) - timestampToMs(a.lastAt));
@@ -3042,7 +3958,7 @@ function subscribeFirebaseConversations(db, fsMod) {
         state.alerts.seeded.messages = true;
       } else {
         nextThreads.forEach((t) => {
-          if (!isThreadUnread(t, myUid) || t.lastSenderUid === myUid) return;
+          if (!isThreadUnread(t, myUid) || t.lastSenderUid === myUid || t.mutedBy?.[myUid]) return;
           const msgKey = `${t.id}:${timestampToMs(t.lastAt)}`;
           if (state.alerts.seenMsgKeys.has(msgKey)) return;
           state.alerts.seenMsgKeys.add(msgKey);
@@ -3065,19 +3981,19 @@ function subscribeFirebaseConversations(db, fsMod) {
         });
       }
 
-      if (state.activeThreadId) {
-        if (nextThreads.some((t) => t.id === state.activeThreadId)) {
-          subscribeActiveThreadMessages(db, fsMod, state.activeThreadId);
-        } else {
-          state.activeThreadId = nextThreads[0]?.id || null;
-          if (state.activeThreadId) subscribeActiveThreadMessages(db, fsMod, state.activeThreadId);
-        }
+      if (state.activeThreadId && nextThreads.some((t) => t.id === state.activeThreadId)) {
+        subscribeActiveThreadMessages(db, fsMod, state.activeThreadId);
+      } else if (!state.activeThreadId && nextThreads.length) {
+        state.activeThreadId = nextThreads[0].id;
+        subscribeActiveThreadMessages(db, fsMod, state.activeThreadId);
       }
 
+      saveUserExtras();
       renderUnreadCounts();
       if (state.view === "messages") {
         renderMessagesView();
       }
+      hydrateFallbackThreads(db, fsMod, myUid, nextThreads, seq);
     },
     (err) => {
       console.warn("Conversations listener warning:", err?.message || err);
@@ -3185,6 +4101,7 @@ async function initFirebaseMode(cfg) {
         subscribeFirebaseFriendships(db, fsMod);
         subscribeFirebaseConversations(db, fsMod);
         subscribeFirebaseNotes(db, fsMod);
+        callCtrl.subscribeIncomingCalls(db, fsMod, user.uid);
       } else {
         clearUserFirebaseSubscriptions();
         state.profile = null;
@@ -3355,7 +4272,6 @@ function bindEvents() {
   $("#activityTopBtn")?.addEventListener("click", () => setView("activity"));
   $("#messagesTopBtn")?.addEventListener("click", () => setView("messages"));
   $("#topAvatar")?.addEventListener("click", () => openProfile(null));
-  $("#sidebarAvatar")?.addEventListener("click", () => openProfile(null));
 
   // Search
   $("#searchInput")?.addEventListener("input", () => {
@@ -3984,7 +4900,10 @@ function bindEvents() {
     })
   );
 
-  $("#editAvatarInput")?.addEventListener("change", async () => {
+  $("#editDisplayName")?.addEventListener("input", syncAvatarPreviewMeta);
+  $("#editUsername")?.addEventListener("input", syncAvatarPreviewMeta);
+
+  $("#editAvatarInput")?.addEventListener("change", () => {
     const file = $("#editAvatarInput").files[0];
     $("#profileError").textContent = "";
     if (!file) return;
@@ -3993,18 +4912,81 @@ function bindEvents() {
       $("#editAvatarInput").value = "";
       return;
     }
+    if (file.size > 8 * 1024 * 1024) {
+      $("#profileError").textContent = "Choose a photo smaller than 8 MB.";
+      $("#editAvatarInput").value = "";
+      return;
+    }
     state.selectedAvatarFile = file;
     state.avatarRemoved = false;
     state.selectedAvatarDataUrl = URL.createObjectURL(file);
-    setAvatar($("#editAvatarPreview"), $("#editDisplayName").value || "Y", state.selectedAvatarDataUrl);
+    resetAvatarCropState();
+    const cropImg = $("#avatarCropImg");
+    cropImg.onload = () => {
+      state.avatarCrop.naturalWidth = cropImg.naturalWidth || cropImg.width || 1;
+      state.avatarCrop.naturalHeight = cropImg.naturalHeight || cropImg.height || 1;
+      if ($("#avatarCropWrap")) $("#avatarCropWrap").hidden = false;
+      renderAvatarCropPreview();
+    };
+    cropImg.src = state.selectedAvatarDataUrl;
     $("#removeAvatarBtn").hidden = false;
+  });
+
+  $("#avatarCropZoom")?.addEventListener("input", () => {
+    state.avatarCrop.zoom = Number($("#avatarCropZoom").value) || 1;
+    renderAvatarCropPreview();
+  });
+
+  $("#avatarCropResetBtn")?.addEventListener("click", () => {
+    state.avatarCrop.zoom = 1;
+    state.avatarCrop.panX = 0;
+    state.avatarCrop.panY = 0;
+    renderAvatarCropPreview();
+  });
+
+  let avatarDrag = { active: false, pointerId: null, startX: 0, startY: 0, basePanX: 0, basePanY: 0 };
+  const avatarStage = $("#avatarCropStage");
+  avatarStage?.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 && e.pointerType === "mouse") return;
+    if (!state.avatarCrop.naturalWidth) return;
+    avatarDrag = {
+      active: true,
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      basePanX: state.avatarCrop.panX,
+      basePanY: state.avatarCrop.panY
+    };
+    avatarStage.classList.add("dragging");
+    avatarStage.setPointerCapture?.(e.pointerId);
+  });
+  avatarStage?.addEventListener("pointermove", (e) => {
+    if (!avatarDrag.active || e.pointerId !== avatarDrag.pointerId) return;
+    state.avatarCrop.panX = avatarDrag.basePanX + (e.clientX - avatarDrag.startX);
+    state.avatarCrop.panY = avatarDrag.basePanY + (e.clientY - avatarDrag.startY);
+    renderAvatarCropPreview();
+  });
+  ["pointerup", "pointercancel"].forEach((evt) => {
+    avatarStage?.addEventListener(evt, (e) => {
+      if (avatarDrag.active && e.pointerId === avatarDrag.pointerId) {
+        avatarDrag.active = false;
+        avatarStage.classList.remove("dragging");
+        avatarStage.releasePointerCapture?.(e.pointerId);
+      }
+    });
   });
 
   $("#removeAvatarBtn")?.addEventListener("click", () => {
     state.selectedAvatarFile = null;
     state.selectedAvatarDataUrl = "";
     state.avatarRemoved = true;
+    resetAvatarCropState();
     $("#editAvatarInput").value = "";
+    if ($("#avatarCropWrap")) $("#avatarCropWrap").hidden = true;
+    if ($("#avatarCropImg")) {
+      $("#avatarCropImg").src = "";
+      $("#avatarCropImg").removeAttribute("style");
+    }
     setAvatar($("#editAvatarPreview"), $("#editDisplayName").value || "Y", "");
     $("#removeAvatarBtn").hidden = true;
   });
@@ -4048,10 +5030,26 @@ function bindEvents() {
     }
   });
 
-  $("#chatThreadProfileBtn")?.addEventListener("click", (e) => {
-    const partnerUid = e.currentTarget.dataset.partnerUid;
-    if (partnerUid) openProfile(partnerUid);
+  const toggleChatDetails = () => {
+    if (!state.activeThreadId) return;
+    state.chatDetailsOpen = !state.chatDetailsOpen;
+    renderChatThread();
+  };
+  $("#chatThreadProfileBtn")?.addEventListener("click", toggleChatDetails);
+  $("#chatDetailsToggleBtn")?.addEventListener("click", toggleChatDetails);
+  $("#closeChatDetailsBtn")?.addEventListener("click", () => {
+    state.chatDetailsOpen = false;
+    renderChatThread();
   });
+
+  $("#chatVoiceCallBtn")?.addEventListener("click", () => startCallForActiveThread("audio"));
+  $("#chatVideoCallBtn")?.addEventListener("click", () => startCallForActiveThread("video"));
+  $("#incomingCallAcceptBtn")?.addEventListener("click", () => callCtrl.acceptIncomingCall());
+  $("#incomingCallDeclineBtn")?.addEventListener("click", () => callCtrl.declineIncomingCall());
+  $("#callMuteBtn")?.addEventListener("click", () => callCtrl.toggleMute());
+  $("#callCameraBtn")?.addEventListener("click", () => callCtrl.toggleCamera());
+  $("#callFlipBtn")?.addEventListener("click", () => callCtrl.switchCamera());
+  $("#callHangupBtn")?.addEventListener("click", () => callCtrl.hangUp());
 
   $("#noteForm")?.addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -4179,14 +5177,45 @@ function bindEvents() {
     await startOrOpenThread(friend);
   });
 
+  async function clearThreadForCurrentUser(targetThreadId) {
+    if (!targetThreadId) return;
+    if (state.mode === "firebase" && state.firebase && state.user) {
+      try {
+        const { db, mods } = state.firebase;
+        await mods.updateDoc(mods.doc(db, "conversations", targetThreadId), {
+          [`hiddenFor.${state.user.uid}`]: Date.now(),
+          [`unreadCounts.${state.user.uid}`]: 0
+        });
+      } catch (err) {
+        showToast(err?.message || "Could not clear conversation.");
+        return;
+      }
+    }
+    state.threads = state.threads.filter((t) => t.id !== targetThreadId);
+    state.chatDetailsOpen = false;
+    state.pendingChatAttachment = null;
+    state.activeThreadId = state.threads[0]?.id || null;
+    if (state.activeThreadId && state.mode === "firebase" && state.firebase) {
+      subscribeActiveThreadMessages(state.firebase.db, state.firebase.mods, state.activeThreadId);
+    }
+    $("#messageLayout").dataset.mobilePane = "inbox";
+    syncShellState();
+    saveUserExtras();
+    renderUnreadCounts();
+    renderMessagesView();
+    showToast("Chat cleared.");
+  }
+
   $("#inboxList")?.addEventListener("click", (e) => {
     const row = e.target.closest("[data-thread-id]");
     if (!row) return;
     if (state.activeThreadId && state.activeThreadId !== row.dataset.threadId) {
       const prev = state.threads.find((t) => t.id === state.activeThreadId);
       if (prev) signalTyping(prev, false);
+      state.pendingChatAttachment = null;
     }
     state.activeThreadId = row.dataset.threadId;
+    saveUserExtras();
     if (state.mode === "firebase" && state.firebase) {
       subscribeActiveThreadMessages(state.firebase.db, state.firebase.mods, state.activeThreadId);
     }
@@ -4199,51 +5228,131 @@ function bindEvents() {
     const currentThread = state.threads.find((t) => t.id === state.activeThreadId);
     if (currentThread) signalTyping(currentThread, false);
     state.replyingTo = null;
+    state.chatDetailsOpen = false;
     $("#messageLayout").dataset.mobilePane = "inbox";
     syncShellState();
+    renderChatThread();
   });
 
-  $("#deleteThreadBtn")?.addEventListener("click", () => {
-    if (!state.activeThreadId) return;
-    const targetThreadId = state.activeThreadId;
-    openConfirm({
-      title: "Delete conversation?",
-      message:
-        state.mode === "firebase"
-          ? "This conversation will be cleared from your inbox."
-          : "This chat history will be removed from this device.",
-      confirmLabel: "Delete",
-      onConfirm: async () => {
-        if (state.mode === "firebase" && state.firebase && state.user) {
-          try {
-            const { db, mods } = state.firebase;
-            await mods.updateDoc(mods.doc(db, "conversations", targetThreadId), {
-              [`hiddenFor.${state.user.uid}`]: Date.now()
-            });
-          } catch (err) {
-            showToast(err?.message || "Could not remove conversation.");
-            return;
-          }
-        }
-        state.threads = state.threads.filter((t) => t.id !== targetThreadId);
-        state.activeThreadId = state.threads[0]?.id || null;
-        if (state.activeThreadId && state.mode === "firebase" && state.firebase) {
-          subscribeActiveThreadMessages(state.firebase.db, state.firebase.mods, state.activeThreadId);
-        }
-        $("#messageLayout").dataset.mobilePane = "inbox";
-        syncShellState();
-        saveUserExtras();
-        renderUnreadCounts();
-        renderMessagesView();
-        showToast("Conversation deleted.");
+  $("#chatDetailsBody")?.addEventListener("click", async (e) => {
+    const tabBtn = e.target.closest("[data-details-tab]");
+    if (tabBtn) {
+      state.chatDetailsTab = tabBtn.dataset.detailsTab;
+      renderChatThread();
+      return;
+    }
+
+    const previewBtn = e.target.closest("[data-preview-image-url]");
+    if (previewBtn) {
+      const thread = state.threads.find((t) => t.id === state.activeThreadId);
+      openMediaPreviewModal({
+        imageURL: previewBtn.dataset.previewImageUrl,
+        title: thread?.name || "Shared photo",
+        caption: previewBtn.dataset.previewCaption || ""
+      });
+      return;
+    }
+
+    const voiceBtn = e.target.closest("[data-play-voice]");
+    if (voiceBtn) {
+      toggleVoicePlayback(voiceBtn.dataset.playVoice, voiceBtn.dataset.voiceUrl);
+      return;
+    }
+
+    const sharedBtn = e.target.closest("[data-open-shared-post]");
+    if (sharedBtn) {
+      const postId = sharedBtn.dataset.openSharedPost;
+      if (state.posts.some((p) => p.id === postId)) {
+        openLightbox(postId);
+      } else {
+        showToast("This post is no longer available.");
       }
-    });
+      return;
+    }
+
+    const actionBtn = e.target.closest("[data-details-action]");
+    if (!actionBtn) return;
+    const action = actionBtn.dataset.detailsAction;
+    const thread = state.threads.find((t) => t.id === state.activeThreadId);
+    if (!thread) return;
+    const myUid = state.user?.uid || "local-you";
+    const partnerUid = getPartnerUidFromThread(thread, myUid);
+
+    if (action === "call-audio") {
+      startCallForActiveThread("audio");
+    } else if (action === "call-video") {
+      startCallForActiveThread("video");
+    } else if (action === "view-profile") {
+      if (partnerUid) {
+        state.chatDetailsOpen = false;
+        openProfile(partnerUid);
+      }
+    } else if (action === "unpin") {
+      if (state.mode === "firebase" && state.firebase) {
+        try {
+          await state.firebase.mods.updateDoc(
+            state.firebase.mods.doc(state.firebase.db, "conversations", thread.id),
+            { pinnedMessageId: null }
+          );
+        } catch (err) {
+          showToast(err?.message || "Could not unpin message.");
+          return;
+        }
+      }
+      thread.pinnedMessageId = null;
+      saveUserExtras();
+      renderChatThread();
+    } else if (action === "toggle-mute") {
+      const nextMuted = !Boolean(thread.mutedBy?.[myUid]);
+      if (state.mode === "firebase" && state.firebase) {
+        try {
+          await state.firebase.mods.updateDoc(
+            state.firebase.mods.doc(state.firebase.db, "conversations", thread.id),
+            { [`mutedBy.${myUid}`]: nextMuted }
+          );
+        } catch (err) {
+          showToast(err?.message || "Could not update alerts.");
+          return;
+        }
+      }
+      thread.mutedBy = { ...(thread.mutedBy || {}), [myUid]: nextMuted };
+      saveUserExtras();
+      renderInboxList();
+      renderChatThread();
+      showToast(nextMuted ? "Chat alerts muted." : "Chat alerts unmuted.");
+    } else if (action === "clear-chat") {
+      openConfirm({
+        title: "Clear chat?",
+        message:
+          state.mode === "firebase"
+            ? "This conversation will be cleared from your inbox until new messages arrive."
+            : "This chat history will be removed from this device.",
+        confirmLabel: "Clear",
+        onConfirm: () => clearThreadForCurrentUser(thread.id)
+      });
+    } else if (action === "friend-action" && partnerUid) {
+      const rel = getFriendshipStatus(state.friendships, state.user?.uid, partnerUid);
+      if (rel.status === "pending_received") {
+        await acceptFriendRequest(partnerUid);
+      } else if (rel.status === "pending_sent") {
+        declineOrRemoveFriend(partnerUid);
+      } else if (rel.status === "accepted") {
+        declineOrRemoveFriend(partnerUid, {
+          confirmRemove: true,
+          label: thread.name || "this friend"
+        });
+      } else {
+        await sendFriendRequest(partnerUid);
+      }
+    }
   });
 
   $("#chatInput")?.addEventListener("input", () => {
+    const hasText = Boolean($("#chatInput").value.trim());
+    $("#chatForm")?.classList.toggle("has-text", hasText);
     const thread = state.threads.find((t) => t.id === state.activeThreadId);
     if (!thread) return;
-    signalTyping(thread, Boolean($("#chatInput").value.trim()));
+    signalTyping(thread, hasText);
   });
 
   $("#chatInput")?.addEventListener("blur", () => {
@@ -4259,6 +5368,7 @@ function bindEvents() {
     const res = await sendChatMessage({ text });
     if (res.ok) {
       input.value = "";
+      $("#chatForm")?.classList.remove("has-text");
     }
   });
 
@@ -4266,22 +5376,222 @@ function bindEvents() {
     await sendChatMessage({ text: "❤️" });
   });
 
-  $("#chatPhotoInput")?.addEventListener("change", async () => {
+  $("#chatPhotoInput")?.addEventListener("change", () => {
     const file = $("#chatPhotoInput").files[0];
+    $("#chatPhotoInput").value = "";
     if (!file) return;
+    if (!["image/jpeg", "image/png", "image/webp"].includes(file.type)) {
+      showToast("Choose a JPG, PNG, or WebP photo.");
+      return;
+    }
+    if (file.size > 8 * 1024 * 1024) {
+      showToast("Photo must be 8 MB or smaller.");
+      return;
+    }
+    state.pendingChatAttachment = {
+      type: "photo",
+      file,
+      previewUrl: URL.createObjectURL(file),
+      fileName: file.name || "photo.jpg",
+      fileSizeBytes: file.size || 0,
+      mimeType: file.type
+    };
+    renderPendingAttachmentBar();
+    $("#chatAttachmentCaption")?.focus();
+  });
+
+  $("#chatFileInput")?.addEventListener("change", () => {
+    const file = $("#chatFileInput").files[0];
+    $("#chatFileInput").value = "";
+    if (!file) return;
+    if (file.size > 10 * 1024 * 1024) {
+      showToast("Files can be up to 10 MB.");
+      return;
+    }
+    const isPhoto = ["image/jpeg", "image/png", "image/webp"].includes(file.type);
+    state.pendingChatAttachment = {
+      type: isPhoto ? "photo" : "file",
+      file,
+      previewUrl: isPhoto ? URL.createObjectURL(file) : "",
+      fileName: file.name || "attachment",
+      fileSizeBytes: file.size || 0,
+      mimeType: file.type || "application/octet-stream"
+    };
+    renderPendingAttachmentBar();
+    $("#chatAttachmentCaption")?.focus();
+  });
+
+  $("#chatAttachmentCancelBtn")?.addEventListener("click", () => {
+    if (state.pendingChatAttachment?.previewUrl) {
+      URL.revokeObjectURL(state.pendingChatAttachment.previewUrl);
+    }
+    state.pendingChatAttachment = null;
+    renderPendingAttachmentBar();
+  });
+
+  $("#chatAttachmentCaption")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      $("#chatAttachmentSendBtn")?.click();
+    }
+  });
+
+  $("#chatAttachmentSendBtn")?.addEventListener("click", async () => {
+    const att = state.pendingChatAttachment;
+    if (!att) return;
+    const btn = $("#chatAttachmentSendBtn");
+    const caption = ($("#chatAttachmentCaption")?.value || "").trim();
+    setBusy(btn, true, "Sending…");
     try {
-      let imageURL;
-      if (state.mode === "firebase") {
-        const uploaded = await uploadToCloudinary(file);
-        imageURL = uploaded.secure_url;
+      if (att.type === "photo") {
+        let imageURL;
+        if (state.mode === "firebase") {
+          const uploaded = await uploadToCloudinary(att.file, "image");
+          imageURL = uploaded.secure_url;
+        } else {
+          imageURL = await compressImageToDataUrl(att.file, "none", 720);
+        }
+        const res = await sendChatMessage({ kind: "photo", imageURL, text: caption });
+        if (!res.ok) return;
       } else {
-        imageURL = await compressImageToDataUrl(file, "none", 720);
+        let fileURL;
+        if (state.mode === "firebase") {
+          const uploaded = await uploadToCloudinary(att.file, "auto");
+          fileURL = uploaded.secure_url;
+        } else {
+          if (att.fileSizeBytes > 2 * 1024 * 1024) {
+            showToast("In offline demo mode, files can be up to 2 MB.");
+            return;
+          }
+          fileURL = await readFileAsDataUrl(att.file);
+        }
+        const res = await sendChatMessage({
+          kind: "file",
+          text: caption,
+          fileURL,
+          fileName: att.fileName,
+          fileSizeBytes: att.fileSizeBytes,
+          mimeType: att.mimeType
+        });
+        if (!res.ok) return;
       }
-      await sendChatMessage({ imageURL, text: "" });
+      if (att.previewUrl) URL.revokeObjectURL(att.previewUrl);
+      state.pendingChatAttachment = null;
+      renderPendingAttachmentBar();
     } catch (err) {
-      showToast(err?.message || "Could not send photo.");
+      showToast(err?.message || "Could not send attachment.");
     } finally {
-      $("#chatPhotoInput").value = "";
+      setBusy(btn, false);
+    }
+  });
+
+  function stopVoiceRecorderUi() {
+    clearInterval(state.voiceNote.timer);
+    state.voiceNote.timer = null;
+    if (state.voiceNote.stream) {
+      state.voiceNote.stream.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch {
+          // Ignore track stop failure
+        }
+      });
+      state.voiceNote.stream = null;
+    }
+    state.voiceNote.recorder = null;
+    if ($("#voiceRecordBar")) $("#voiceRecordBar").hidden = true;
+    if ($("#chatForm")) $("#chatForm").hidden = false;
+    if ($("#voiceRecordTimer")) $("#voiceRecordTimer").textContent = "0:00";
+  }
+
+  $("#chatMicBtn")?.addEventListener("click", async () => {
+    if (!state.activeThreadId) {
+      showToast("Open a conversation first.");
+      return;
+    }
+    if (state.voiceNote.recorder) return;
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      showToast("Voice recording is not supported in this browser.");
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mimeCandidate = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"].find((m) =>
+        MediaRecorder.isTypeSupported?.(m)
+      );
+      const recorder = mimeCandidate ? new MediaRecorder(stream, { mimeType: mimeCandidate }) : new MediaRecorder(stream);
+      state.voiceNote = {
+        recorder,
+        stream,
+        chunks: [],
+        startedAt: Date.now(),
+        timer: null,
+        cancelled: false
+      };
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) state.voiceNote.chunks.push(ev.data);
+      };
+      recorder.onstop = async () => {
+        const wasCancelled = state.voiceNote.cancelled;
+        const durationSec = Math.max(1, Math.round((Date.now() - state.voiceNote.startedAt) / 1000));
+        const chunks = [...state.voiceNote.chunks];
+        const recMime = recorder.mimeType || "audio/webm";
+        stopVoiceRecorderUi();
+        if (wasCancelled || !chunks.length) return;
+        const blob = new Blob(chunks, { type: recMime });
+        const ext = recMime.includes("mp4") ? "m4a" : "webm";
+        const voiceFile = new File([blob], `voice-${Date.now()}.${ext}`, { type: recMime });
+        try {
+          let audioURL;
+          if (state.mode === "firebase") {
+            const uploaded = await uploadToCloudinary(voiceFile, "auto");
+            audioURL = uploaded.secure_url;
+          } else {
+            audioURL = await readFileAsDataUrl(voiceFile);
+          }
+          await sendChatMessage({
+            kind: "audio",
+            text: "",
+            audioURL,
+            audioDurationSec: durationSec,
+            mimeType: recMime
+          });
+        } catch (err) {
+          showToast(err?.message || "Could not send voice note.");
+        }
+      };
+
+      if ($("#voiceRecordBar")) $("#voiceRecordBar").hidden = false;
+      if ($("#chatForm")) $("#chatForm").hidden = true;
+      if ($("#voiceRecordTimer")) $("#voiceRecordTimer").textContent = "0:00";
+      state.voiceNote.timer = setInterval(() => {
+        const sec = Math.max(0, Math.floor((Date.now() - state.voiceNote.startedAt) / 1000));
+        if ($("#voiceRecordTimer")) $("#voiceRecordTimer").textContent = formatDurationClock(sec);
+      }, 400);
+      recorder.start();
+    } catch {
+      stopVoiceRecorderUi();
+      showToast("Allow microphone permission to record voice notes.");
+    }
+  });
+
+  $("#voiceCancelBtn")?.addEventListener("click", () => {
+    if (!state.voiceNote.recorder) return;
+    state.voiceNote.cancelled = true;
+    try {
+      state.voiceNote.recorder.stop();
+    } catch {
+      stopVoiceRecorderUi();
+    }
+  });
+
+  $("#voiceSendBtn")?.addEventListener("click", () => {
+    if (!state.voiceNote.recorder) return;
+    state.voiceNote.cancelled = false;
+    try {
+      state.voiceNote.recorder.stop();
+    } catch {
+      stopVoiceRecorderUi();
     }
   });
 
@@ -4327,7 +5637,42 @@ function bindEvents() {
     renderChatThread();
   }
 
+  $("#chatMessages")?.addEventListener("scroll", updateChatScrollBottomButton, { passive: true });
+
+  $("#chatScrollBottomBtn")?.addEventListener("click", () => {
+    const container = $("#chatMessages");
+    if (!container) return;
+    container.scrollTo({ top: container.scrollHeight, behavior: "smooth" });
+  });
+
+  $("#chatMessages")?.addEventListener("dblclick", async (e) => {
+    if (e.target.closest("a, button, input")) return;
+    const bubble = e.target.closest("[data-bubble-msg-id]");
+    if (!bubble) return;
+    const thread = state.threads.find((t) => t.id === state.activeThreadId);
+    const msg = thread?.messages.find((m) => m.id === bubble.dataset.bubbleMsgId);
+    if (!thread || !msg) return;
+    await applyMessageReaction(thread, msg, "❤️");
+  });
+
   $("#chatMessages")?.addEventListener("click", async (e) => {
+    const previewImg = e.target.closest("[data-preview-image-url]");
+    if (previewImg) {
+      const thread = state.threads.find((t) => t.id === state.activeThreadId);
+      openMediaPreviewModal({
+        imageURL: previewImg.dataset.previewImageUrl,
+        title: thread?.name || "Shared photo",
+        caption: previewImg.dataset.previewCaption || ""
+      });
+      return;
+    }
+
+    const voiceBtn = e.target.closest("[data-play-voice]");
+    if (voiceBtn) {
+      toggleVoicePlayback(voiceBtn.dataset.playVoice, voiceBtn.dataset.voiceUrl);
+      return;
+    }
+
     const sharedCard = e.target.closest("[data-open-shared-post]");
     if (sharedCard) {
       const targetPostId = sharedCard.dataset.openSharedPost;
@@ -4336,6 +5681,15 @@ function bindEvents() {
       } else {
         showToast("This post is no longer available.");
       }
+      return;
+    }
+
+    const quickHeart = e.target.closest("[data-quick-heart-msg]");
+    if (quickHeart) {
+      const thread = state.threads.find((t) => t.id === state.activeThreadId);
+      const msg = thread?.messages.find((m) => m.id === quickHeart.dataset.quickHeartMsg);
+      if (!thread || !msg) return;
+      await applyMessageReaction(thread, msg, "❤️");
       return;
     }
 
@@ -4383,7 +5737,7 @@ function bindEvents() {
         msgId: msg.id,
         senderUid: msg.senderUid || (msg.from === "outgoing" ? state.user?.uid : thread.uid) || "",
         senderName: msg.senderName || thread.name,
-        text: msg.text || "Photo"
+        text: formatThreadSnippet(msg, "Attachment")
       };
       renderChatThread();
       $("#chatInput")?.focus();
@@ -4494,23 +5848,52 @@ function bindEvents() {
   });
 }
 
-async function sendChatMessage({ text = "", imageURL = "" }, { partner = null } = {}) {
+async function sendChatMessage(
+  {
+    kind = "",
+    text = "",
+    imageURL = "",
+    audioURL = "",
+    audioDurationSec = 0,
+    fileURL = "",
+    fileName = "",
+    fileSizeBytes = 0,
+    mimeType = "",
+    callType = "",
+    callStatus = "",
+    callDurationSec = 0
+  } = {},
+  { partner = null, threadId = null } = {}
+) {
   let thread = null;
-  if (partner) {
+  if (threadId) {
+    thread = state.threads.find((t) => t.id === threadId);
+  }
+  if (!thread && partner) {
     thread = await startOrOpenThread(partner, { switchView: false });
-  } else {
+  }
+  if (!thread && !threadId && !partner) {
     thread = state.threads.find((t) => t.id === state.activeThreadId);
   }
   if (!thread) return { ok: false, error: "Select a conversation first." };
 
   const cleanText = String(text || "");
   const cleanImage = String(imageURL || "");
-  if (!cleanText && !cleanImage) return { ok: false };
+  const cleanAudio = String(audioURL || "");
+  const cleanFile = String(fileURL || "");
+  const resolvedKind =
+    kind ||
+    (callType ? "call" : cleanAudio ? "audio" : cleanFile ? "file" : cleanImage ? "photo" : "text");
+
+  if (!cleanText && !cleanImage && !cleanAudio && !cleanFile && resolvedKind !== "call") {
+    return { ok: false };
+  }
 
   const myUid = state.user?.uid || "local-you";
   const myName = state.profile?.displayName || state.user?.displayName || "You";
+  const partnerUid = getPartnerUidFromThread(thread, myUid);
   const replyPayload =
-    state.replyingTo?.threadId === thread.id
+    state.replyingTo?.threadId === thread.id && resolvedKind !== "call"
       ? {
           msgId: state.replyingTo.msgId || "",
           senderUid: state.replyingTo.senderUid || "",
@@ -4518,6 +5901,29 @@ async function sendChatMessage({ text = "", imageURL = "" }, { partner = null } 
           text: state.replyingTo.text || ""
         }
       : null;
+
+  const docPayload = {
+    senderUid: myUid,
+    senderName: myName,
+    kind: resolvedKind,
+    text: cleanText,
+    imageURL: cleanImage,
+    audioURL: cleanAudio,
+    audioDurationSec: Number(audioDurationSec) || 0,
+    fileURL: cleanFile,
+    fileName: String(fileName || ""),
+    fileSizeBytes: Number(fileSizeBytes) || 0,
+    mimeType: String(mimeType || ""),
+    replyTo: replyPayload,
+    reactions: []
+  };
+  if (resolvedKind === "call" && callType) {
+    docPayload.callType = callType;
+    docPayload.callStatus = callStatus || "ended";
+    docPayload.callDurationSec = Number(callDurationSec) || 0;
+  }
+
+  const snippet = formatThreadSnippet(docPayload, "Sent a message");
 
   if (state.mode === "firebase" && state.firebase) {
     if (!state.user) {
@@ -4527,12 +5933,7 @@ async function sendChatMessage({ text = "", imageURL = "" }, { partner = null } 
     try {
       const { db, mods } = state.firebase;
       await mods.addDoc(mods.collection(db, "conversations", thread.id, "messages"), {
-        senderUid: myUid,
-        senderName: myName,
-        text: cleanText,
-        imageURL: cleanImage,
-        replyTo: replyPayload,
-        reactions: [],
+        ...docPayload,
         createdAt: mods.serverTimestamp()
       });
       clearTimeout(state.typingMeta.clearTimer);
@@ -4540,15 +5941,24 @@ async function sendChatMessage({ text = "", imageURL = "" }, { partner = null } 
       state.typingMeta.lastSentAt = 0;
       thread.typing = { ...(thread.typing || {}), [myUid]: 0 };
 
-      const snippet = formatThreadSnippet({ text: cleanText, imageURL: cleanImage }, "Sent a photo");
-      await mods.updateDoc(mods.doc(db, "conversations", thread.id), {
+      const convUpdates = {
         lastMessage: snippet,
         lastSenderUid: myUid,
         lastAt: mods.serverTimestamp(),
         [`lastReadAt.${myUid}`]: mods.serverTimestamp(),
+        [`unreadCounts.${myUid}`]: 0,
+        [`hiddenFor.${myUid}`]: 0,
         [`typing.${myUid}`]: 0
-      });
-      state.replyingTo = null;
+      };
+      if (partnerUid && partnerUid !== myUid) {
+        convUpdates[`hiddenFor.${partnerUid}`] = 0;
+        convUpdates[`unreadCounts.${partnerUid}`] = mods.increment(1);
+      }
+
+      await mods.updateDoc(mods.doc(db, "conversations", thread.id), convUpdates);
+      if (resolvedKind !== "call") state.replyingTo = null;
+      saveUserExtras();
+      renderUnreadCounts();
       if (state.view === "messages") renderMessagesView();
       return { ok: true };
     } catch (err) {
@@ -4566,23 +5976,21 @@ async function sendChatMessage({ text = "", imageURL = "" }, { partner = null } 
   state.typingMeta.lastSentAt = 0;
   const now = Date.now();
   thread.typing = { ...(thread.typing || {}), [myUid]: 0 };
+  thread.hiddenFor = { ...(thread.hiddenFor || {}), [myUid]: 0 };
   thread.lastReadAt = { ...(thread.lastReadAt || {}), [myUid]: now };
+  thread.unreadCounts = { ...(thread.unreadCounts || {}), [myUid]: 0 };
   thread.messages.push({
-    id: `m-${now}`,
-    senderUid: myUid,
-    senderName: myName,
+    id: `m-${now}-${Math.random().toString(36).slice(2, 6)}`,
+    ...docPayload,
     from: "outgoing",
-    text: cleanText,
-    imageURL: cleanImage,
-    replyTo: replyPayload,
-    createdAt: now,
-    reactions: []
+    createdAt: now
   });
-  thread.lastMessage = formatThreadSnippet({ text: cleanText, imageURL: cleanImage }, "Sent a photo");
+  thread.lastMessage = snippet;
   thread.lastSenderUid = myUid;
   thread.lastAt = now;
-  state.replyingTo = null;
+  if (resolvedKind !== "call") state.replyingTo = null;
   saveUserExtras();
+  renderUnreadCounts();
   if (state.view === "messages") renderMessagesView();
   return { ok: true };
 }

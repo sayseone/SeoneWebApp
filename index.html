@@ -51,9 +51,11 @@
           <span>Activity</span>
           <span class="nav-count" id="navActivityCount" hidden>0</span>
         </button>
-        <button class="nav-item" type="button" data-view="profile">
-          <span class="nav-icon"><i class="fa-regular fa-circle-user" aria-hidden="true"></i></span>
-          <span>Profile</span>
+        <button class="nav-item" type="button" data-view="profile" id="sidebarProfileNavBtn">
+          <span class="nav-icon">
+            <span class="avatar avatar-nav" id="sidebarNavAvatar">G</span>
+          </span>
+          <span id="sidebarProfileLabel">Profile</span>
         </button>
       </nav>
 
@@ -65,13 +67,6 @@
       </div>
 
       <div class="sidebar-bottom">
-        <div class="sidebar-user-chip">
-          <button class="avatar avatar-small" id="sidebarAvatar" type="button" aria-label="Open profile">G</button>
-          <div class="sidebar-user-meta">
-            <strong id="sidebarUserName">Guest</strong>
-            <span id="sidebarUserHandle">Not signed in</span>
-          </div>
-        </div>
         <button class="nav-item nav-install" id="installAppSidebarBtn" type="button" hidden aria-label="Install SaySeone app">
           <span class="nav-icon"><i class="fa-solid fa-download" aria-hidden="true"></i></span>
           <span>Install app</span>
@@ -111,6 +106,7 @@
           </button>
           <button class="icon-button" id="activityTopBtn" type="button" aria-label="Activity" title="Activity">
             <i class="fa-regular fa-heart" aria-hidden="true"></i>
+            <span class="icon-badge" id="topActivityBadge" hidden>0</span>
           </button>
           <button class="icon-button" id="messagesTopBtn" type="button" aria-label="Messages" title="Messages">
             <i class="fa-regular fa-paper-plane" aria-hidden="true"></i>
@@ -265,47 +261,109 @@
                   <button class="icon-button subtle mobile-chat-back" id="chatBackBtn" type="button" aria-label="Back to messages">
                     <i class="fa-solid fa-chevron-left" aria-hidden="true"></i>
                   </button>
-                  <button class="chat-head-profile-btn" id="chatThreadProfileBtn" type="button" aria-label="View friend profile">
+                  <button class="chat-head-profile-btn" id="chatThreadProfileBtn" type="button" aria-label="Open conversation details" aria-expanded="false">
                     <span class="avatar avatar-small" id="chatThreadAvatar">F</span>
                     <span class="chat-head-meta">
                       <strong id="chatThreadName">Friend</strong>
                       <span id="chatThreadSub">@username</span>
                     </span>
                   </button>
-                  <button class="icon-button subtle danger" id="deleteThreadBtn" type="button" aria-label="Delete conversation" title="Delete conversation">
-                    <i class="fa-regular fa-trash-can" aria-hidden="true"></i>
-                  </button>
-                </div>
-
-                <div class="pinned-banner" id="pinnedBanner" hidden>
-                  <i class="fa-solid fa-thumbtack" aria-hidden="true"></i>
-                  <span id="pinnedBannerText"></span>
-                  <button type="button" id="unpinBannerBtn" aria-label="Unpin message">×</button>
-                </div>
-
-                <div class="chat-messages" id="chatMessages"></div>
-
-                <div class="reply-preview-bar" id="replyPreviewBar" hidden>
-                  <div>
-                    <small>Replying to <strong id="replyPreviewSender"></strong></small>
-                    <p id="replyPreviewText"></p>
+                  <div class="chat-head-actions">
+                    <button class="icon-button subtle" id="chatVoiceCallBtn" type="button" aria-label="Start voice call" title="Voice call">
+                      <i class="fa-solid fa-phone" aria-hidden="true"></i>
+                    </button>
+                    <button class="icon-button subtle" id="chatVideoCallBtn" type="button" aria-label="Start video call" title="Video call">
+                      <i class="fa-solid fa-video" aria-hidden="true"></i>
+                    </button>
+                    <button class="icon-button subtle" id="chatDetailsToggleBtn" type="button" aria-label="Conversation details" title="Details">
+                      <i class="fa-solid fa-circle-info" aria-hidden="true"></i>
+                    </button>
                   </div>
-                  <button type="button" id="cancelReplyBtn" aria-label="Cancel reply">×</button>
                 </div>
 
-                <form class="chat-compose" id="chatForm">
-                  <label class="chat-attach-btn" for="chatPhotoInput" title="Send photo" aria-label="Attach photo">
-                    <i class="fa-regular fa-image" aria-hidden="true"></i>
-                    <input id="chatPhotoInput" type="file" accept="image/jpeg,image/png,image/webp" hidden>
-                  </label>
-                  <input id="chatInput" type="text" placeholder="Message…" autocomplete="off" aria-label="Write a message">
-                  <button class="chat-quick-heart" id="chatHeartBtn" type="button" aria-label="Send heart">
-                    <i class="fa-regular fa-heart" aria-hidden="true"></i>
-                  </button>
-                  <button class="chat-send-btn" type="submit" aria-label="Send message">
-                    <i class="fa-solid fa-paper-plane" aria-hidden="true"></i>
-                  </button>
-                </form>
+                <div class="chat-body-split" id="chatBodySplit">
+                  <div class="chat-thread-column">
+                    <div class="pinned-banner" id="pinnedBanner" hidden>
+                      <i class="fa-solid fa-thumbtack" aria-hidden="true"></i>
+                      <span id="pinnedBannerText"></span>
+                      <button type="button" id="unpinBannerBtn" aria-label="Unpin message">×</button>
+                    </div>
+
+                    <div class="chat-messages-stage">
+                      <div class="chat-messages" id="chatMessages"></div>
+                      <button class="chat-scroll-bottom-btn" id="chatScrollBottomBtn" type="button" hidden aria-label="Scroll to latest messages" title="Jump to latest">
+                        <i class="fa-solid fa-arrow-down" aria-hidden="true"></i>
+                      </button>
+                    </div>
+
+                    <div class="reply-preview-bar" id="replyPreviewBar" hidden>
+                      <div>
+                        <small>Replying to <strong id="replyPreviewSender"></strong></small>
+                        <p id="replyPreviewText"></p>
+                      </div>
+                      <button type="button" id="cancelReplyBtn" aria-label="Cancel reply">×</button>
+                    </div>
+
+                    <div class="chat-attachment-bar" id="chatAttachmentBar" hidden>
+                      <div class="chat-attachment-preview" id="chatAttachmentPreview"></div>
+                      <div class="chat-attachment-controls">
+                        <input id="chatAttachmentCaption" type="text" maxlength="500" placeholder="Add a caption…" aria-label="Attachment caption">
+                        <div class="chat-attachment-btns">
+                          <button class="secondary-button compact" id="chatAttachmentCancelBtn" type="button">Cancel</button>
+                          <button class="primary-button compact" id="chatAttachmentSendBtn" type="button">Send</button>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div class="voice-record-bar" id="voiceRecordBar" hidden>
+                      <div class="voice-record-status">
+                        <span class="voice-rec-dot" aria-hidden="true"></span>
+                        <span>Recording voice note</span>
+                        <strong id="voiceRecordTimer">0:00</strong>
+                      </div>
+                      <div class="voice-record-actions">
+                        <button class="icon-button subtle danger" id="voiceCancelBtn" type="button" aria-label="Discard voice note" title="Discard">
+                          <i class="fa-regular fa-trash-can" aria-hidden="true"></i>
+                        </button>
+                        <button class="primary-button compact" id="voiceSendBtn" type="button" aria-label="Send voice note">
+                          <i class="fa-solid fa-paper-plane" aria-hidden="true"></i>
+                          <span>Send</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <form class="chat-compose" id="chatForm">
+                      <label class="chat-attach-btn" for="chatPhotoInput" title="Send photo" aria-label="Attach photo">
+                        <i class="fa-regular fa-image" aria-hidden="true"></i>
+                        <input id="chatPhotoInput" type="file" accept="image/jpeg,image/png,image/webp" hidden>
+                      </label>
+                      <label class="chat-attach-btn" for="chatFileInput" title="Send file" aria-label="Attach file">
+                        <i class="fa-solid fa-paperclip" aria-hidden="true"></i>
+                        <input id="chatFileInput" type="file" accept=".pdf,.txt,.csv,.doc,.docx,.zip,image/*" hidden>
+                      </label>
+                      <input id="chatInput" type="text" placeholder="Message…" autocomplete="off" aria-label="Write a message">
+                      <button class="chat-mic-btn" id="chatMicBtn" type="button" aria-label="Record voice note" title="Voice note">
+                        <i class="fa-solid fa-microphone" aria-hidden="true"></i>
+                      </button>
+                      <button class="chat-quick-heart" id="chatHeartBtn" type="button" aria-label="Send heart">
+                        <i class="fa-regular fa-heart" aria-hidden="true"></i>
+                      </button>
+                      <button class="chat-send-btn" type="submit" aria-label="Send message">
+                        <i class="fa-solid fa-paper-plane" aria-hidden="true"></i>
+                      </button>
+                    </form>
+                  </div>
+
+                  <aside class="chat-details-drawer" id="chatDetailsDrawer" hidden aria-label="Conversation details">
+                    <div class="chat-details-head">
+                      <button class="icon-button subtle" id="closeChatDetailsBtn" type="button" aria-label="Close details">
+                        <i class="fa-solid fa-chevron-left" aria-hidden="true"></i>
+                      </button>
+                      <h3>Details</h3>
+                    </div>
+                    <div class="chat-details-scroll" id="chatDetailsBody"></div>
+                  </aside>
+                </div>
               </div>
             </div>
           </div>
@@ -347,8 +405,8 @@
       <i class="fa-regular fa-heart" aria-hidden="true"></i>
       <span class="mobile-nav-badge" id="mobileActivityBadge" hidden>0</span>
     </button>
-    <button class="mobile-nav-item" type="button" data-view="profile" aria-label="Profile">
-      <i class="fa-regular fa-circle-user" aria-hidden="true"></i>
+    <button class="mobile-nav-item" type="button" data-view="profile" aria-label="Profile" id="mobileProfileNavBtn">
+      <span class="avatar avatar-mobile-nav" id="mobileNavAvatar">G</span>
     </button>
   </nav>
 
@@ -450,7 +508,14 @@
       <h2 id="profileModalTitle">Edit profile</h2>
       <form id="profileForm">
         <div class="profile-photo-edit">
-          <div class="avatar avatar-large" id="editAvatarPreview">Y</div>
+          <div class="avatar-preview-card" id="avatarLivePreviewCard" aria-label="Preview after saving">
+            <div class="avatar avatar-large" id="editAvatarPreview">Y</div>
+            <div class="avatar-preview-meta">
+              <span class="avatar-preview-label">Preview after saving</span>
+              <strong id="editPreviewName">Your name</strong>
+              <span id="editPreviewHandle">@username</span>
+            </div>
+          </div>
           <div class="profile-photo-btns">
             <label class="secondary-button compact" for="editAvatarInput">
               Upload photo
@@ -459,6 +524,19 @@
             <button class="ghost-button compact danger-text" id="removeAvatarBtn" type="button" hidden>Remove</button>
           </div>
         </div>
+
+        <div class="avatar-crop-wrap" id="avatarCropWrap" hidden>
+          <div class="avatar-crop-stage" id="avatarCropStage" aria-label="Drag to frame profile picture">
+            <img id="avatarCropImg" alt="Crop profile photo" draggable="false">
+            <div class="avatar-crop-mask" aria-hidden="true"></div>
+          </div>
+          <div class="crop-zoom-row">
+            <i class="fa-solid fa-magnifying-glass-plus" aria-hidden="true"></i>
+            <input id="avatarCropZoom" type="range" min="1" max="3" step="0.05" value="1" aria-label="Zoom profile photo">
+            <button class="ghost-button compact" id="avatarCropResetBtn" type="button">Reset</button>
+          </div>
+        </div>
+
         <label>Display name
           <input id="editDisplayName" maxlength="40" required>
         </label>
@@ -702,6 +780,57 @@
         <button class="primary-button full-width" type="button" data-close="installModal">Got it</button>
       </div>
     </section>
+  </div>
+
+  <!-- Incoming Call Banner -->
+  <div class="incoming-call-banner" id="incomingCallBanner" role="dialog" aria-label="Incoming call" hidden>
+    <span class="avatar avatar-medium" id="incomingCallAvatar">F</span>
+    <div class="incoming-call-meta">
+      <strong id="incomingCallName">Friend</strong>
+      <span id="incomingCallType">Incoming voice call…</span>
+    </div>
+    <div class="incoming-call-actions">
+      <button class="call-pill-btn decline" id="incomingCallDeclineBtn" type="button" aria-label="Decline call">
+        <i class="fa-solid fa-phone-slash" aria-hidden="true"></i>
+      </button>
+      <button class="call-pill-btn accept" id="incomingCallAcceptBtn" type="button" aria-label="Accept call">
+        <i class="fa-solid fa-phone" aria-hidden="true"></i>
+      </button>
+    </div>
+  </div>
+
+  <!-- Active Call Stage Overlay -->
+  <div class="call-overlay" id="callOverlay" role="dialog" aria-modal="true" aria-label="Active call" hidden>
+    <div class="call-stage">
+      <video id="callRemoteVideo" autoplay playsinline></video>
+      <div class="call-audio-fallback" id="callAudioFallback">
+        <div class="call-avatar-pulse">
+          <span class="avatar avatar-xl" id="callStageAvatar">F</span>
+        </div>
+        <h2 id="callStageName">Friend</h2>
+        <p id="callStageStatus">Calling…</p>
+        <span class="call-timer" id="callTimer" hidden>0:00</span>
+      </div>
+      <div class="call-top-pill" id="callTopPill">
+        <span id="callTopLabel">Voice call</span>
+        <strong id="callTopTimer">0:00</strong>
+      </div>
+      <video id="callLocalVideo" autoplay playsinline muted hidden></video>
+      <div class="call-controls">
+        <button class="call-ctrl-btn" id="callMuteBtn" type="button" aria-label="Mute microphone" title="Mute">
+          <i class="fa-solid fa-microphone" aria-hidden="true"></i>
+        </button>
+        <button class="call-ctrl-btn" id="callCameraBtn" type="button" aria-label="Toggle camera" title="Camera" hidden>
+          <i class="fa-solid fa-video" aria-hidden="true"></i>
+        </button>
+        <button class="call-ctrl-btn" id="callFlipBtn" type="button" aria-label="Switch camera" title="Switch camera" hidden>
+          <i class="fa-solid fa-camera-rotate" aria-hidden="true"></i>
+        </button>
+        <button class="call-ctrl-btn end" id="callHangupBtn" type="button" aria-label="End call" title="End call">
+          <i class="fa-solid fa-phone-slash" aria-hidden="true"></i>
+        </button>
+      </div>
+    </div>
   </div>
 
   <div class="offline-banner" id="offlineBanner" role="status" aria-live="polite" hidden>

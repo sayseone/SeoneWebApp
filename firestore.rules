@@ -104,12 +104,14 @@ service cloud.firestore {
         && request.resource.data.participants[1] is string
         && request.resource.data.participants[0] != request.resource.data.participants[1]
         && request.resource.data.keys().hasOnly([
-          'participants', 'lastMessage', 'lastSenderUid', 'lastAt', 'pinnedMessageId', 'lastReadAt', 'hiddenFor', 'typing'
+          'participants', 'lastMessage', 'lastSenderUid', 'lastAt', 'pinnedMessageId',
+          'lastReadAt', 'hiddenFor', 'typing', 'unreadCounts', 'mutedBy'
         ]);
       allow update: if isParticipantDoc(resource.data)
         && request.resource.data.participants == resource.data.participants
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-          'lastMessage', 'lastSenderUid', 'lastAt', 'pinnedMessageId', 'lastReadAt', 'hiddenFor', 'typing'
+          'lastMessage', 'lastSenderUid', 'lastAt', 'pinnedMessageId',
+          'lastReadAt', 'hiddenFor', 'typing', 'unreadCounts', 'mutedBy'
         ]);
       allow delete: if false;
 
@@ -118,18 +120,64 @@ service cloud.firestore {
         allow create: if threadParticipant()
           && request.resource.data.senderUid == request.auth.uid
           && request.resource.data.keys().hasOnly([
-            'senderUid', 'senderName', 'text', 'imageURL', 'replyTo', 'reactions', 'createdAt'
+            'senderUid', 'senderName', 'kind', 'text', 'imageURL',
+            'audioURL', 'audioDurationSec', 'fileURL', 'fileName', 'fileSizeBytes', 'mimeType',
+            'callType', 'callStatus', 'callDurationSec',
+            'replyTo', 'reactions', 'createdAt'
           ])
           && request.resource.data.text is string
           && request.resource.data.text.size() <= 2000
-          && request.resource.data.imageURL is string
-          && (
-            request.resource.data.imageURL == ''
-            || request.resource.data.imageURL.matches('https://res\\.cloudinary\\.com/llgo3roe/image/upload/.*')
-          );
+          && (!('imageURL' in request.resource.data)
+            || request.resource.data.imageURL == ''
+            || request.resource.data.imageURL.matches('https://res\\.cloudinary\\.com/llgo3roe/(image|video|raw)/upload/.*'))
+          && (!('audioURL' in request.resource.data)
+            || request.resource.data.audioURL == ''
+            || request.resource.data.audioURL.matches('https://res\\.cloudinary\\.com/llgo3roe/(image|video|raw)/upload/.*'))
+          && (!('fileURL' in request.resource.data)
+            || request.resource.data.fileURL == ''
+            || request.resource.data.fileURL.matches('https://res\\.cloudinary\\.com/llgo3roe/(image|video|raw)/upload/.*'));
         allow update: if threadParticipant()
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['reactions']);
         allow delete: if threadParticipant() && resource.data.senderUid == request.auth.uid;
+      }
+    }
+
+    match /calls/{callId} {
+      function isCallParticipant(data) {
+        return signedIn() && data.participants is list && request.auth.uid in data.participants;
+      }
+      function parentCallParticipant() {
+        return isCallParticipant(get(/databases/$(database)/documents/calls/$(callId)).data);
+      }
+
+      allow get: if signedIn() && (resource == null || isCallParticipant(resource.data));
+      allow list: if isCallParticipant(resource.data);
+      allow create: if isCallParticipant(request.resource.data)
+        && request.resource.data.callerUid == request.auth.uid
+        && request.resource.data.participants.size() == 2
+        && request.resource.data.type in ['audio', 'video']
+        && request.resource.data.status == 'ringing'
+        && request.resource.data.keys().hasOnly([
+          'threadId', 'participants', 'callerUid', 'calleeUid',
+          'callerName', 'callerPhotoURL', 'type', 'status',
+          'offer', 'answer', 'createdAt', 'endedAt'
+        ]);
+      allow update: if isCallParticipant(resource.data)
+        && request.resource.data.participants == resource.data.participants
+        && request.resource.data.callerUid == resource.data.callerUid
+        && request.resource.data.calleeUid == resource.data.calleeUid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'status', 'answer', 'endedAt'
+        ]);
+      allow delete: if false;
+
+      match /callerCandidates/{candId} {
+        allow read: if parentCallParticipant();
+        allow create: if parentCallParticipant();
+      }
+      match /calleeCandidates/{candId} {
+        allow read: if parentCallParticipant();
+        allow create: if parentCallParticipant();
       }
     }
 

@@ -1,10 +1,11 @@
-const CACHE_NAME = "sayseone-shell-v2";
+const CACHE_NAME = "sayseone-shell-v3";
 const SHELL_ASSETS = [
   "/",
   "/index.html",
   "/style.css",
   "/app.js",
   "/lib/sayseone-core.js",
+  "/lib/sayseone-rtc.js",
   "/manifest.webmanifest",
   "/icon.svg",
   "/pwa-192x192.png",
